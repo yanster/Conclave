@@ -9,7 +9,7 @@ Instead of generating a single draft in one forward pass, Conclave runs competin
 ## Key Capabilities
 
 - **Local Writing Studio (`conclave-studio`)**: Browser UI with the **Swarm Room** live diagram, timeline scrubbing and **History** replay, interactive **Pairwise Editorial Review** matrix, side-by-side manuscript previews, **Saved manuscripts**, and **The Draft Arcade** (`/play`) interactive walkthrough.
-- **Continuous Latent Multi-Agent Search**: Implements the latent-space reasoning mechanics of [SwarmEvolve (arXiv:2611.08483)](https://arxiv.org/pdf/2611.08483) — ridge-regressed output-to-input alignment, hidden-state stepping without vocabulary sampling, centered cosine farthest-point trajectory selection, and rotary KV-cache relocation.
+- **Continuous Latent Multi-Agent Search**: Implements the latent-space reasoning mechanics of [SwarmEvolve (arXiv:2611.08483)](https://arxiv.org/pdf/2611.08483) — ridge-regressed output-to-input alignment (and in-manifold top-$K$ vocabulary-simplex alignment for untied MoE checkpoints), assistant/`[THINK]`-framed hidden-state stepping, centered cosine farthest-point trajectory selection, optional sequential multi-stage latent relays (`Plan → Critique → Refine`), latent-only KV slicing with cosine step deduplication, entropy/drift early halting, and rotary KV-cache relocation.
 - **Multi-Round Editorial Evolution**: Four specialized swarms per round (`derive`, `challenge`, `synthesize`, `explore`), anti-anchoring cold challenge agents, verbatim-clone suppression, structured between-round editorial feedback digests, and adaptive round stopping (`--rounds auto`).
 - **Flexible Pairwise Review**: Compares every candidate pair in both presentation orders `(A, B)` and `(B, A)` to cancel positional bias, using your choice of:
   - **Local writer logit scoring** (default, zero extra memory footprint),
@@ -19,7 +19,7 @@ Instead of generating a single draft in one forward pass, Conclave runs competin
 - **Deterministic Quantitative Grounding**: Exact rational-arithmetic (`fractions.Fraction`) decision-table evaluation for Value-of-Information / contingent-policy problems and AST-based arithmetic checking on explicit equations.
 - **Dual Hardware Backends**:
   - **Apple silicon (MLX)**: Dense Qwen3 checkpoints (default `mlx-community/Qwen3-14B-4bit`).
-  - **NVIDIA CUDA (PyTorch)**: Streaming `compressed-tensors` INT4 loader, fused Triton W4A16 Split-K GEMV and MoE kernels, Multi-Head Latent Attention (MLA) YaRN RoPE KV relocation, and EAGLE-3 + n-gram prompt-lookup speculative decoding (targeting `cyankiwi/Mistral-Small-4-119B-2603-AWQ-4bit`).
+  - **NVIDIA CUDA (PyTorch)**: Streaming `compressed-tensors` INT4 loader, fused Triton W4A16 Split-K GEMV and MoE kernels, Multi-Head Latent Attention (MLA) YaRN RoPE KV relocation, auto-resolved assistant/`[THINK]` latent framing with latent-only KV slicing and entropy/drift early halting, batched sequential latent relays (`--latent-topology hybrid-relay`, studio `spark` preset), and EAGLE-3 + n-gram prompt-lookup speculative decoding (targeting `cyankiwi/Mistral-Small-4-119B-2603-AWQ-4bit`).
 
 ---
 
@@ -81,7 +81,16 @@ Useful studio flags:
   --style "Observational"
 ```
 
-Pass `--context` for public background/source notes, `--confidential-context` for private notes that are never sent to external search or cloud reviewers, `--research` to enable public web verification, and `--trace run.json` to export the full search trace (candidates, parent lineage, retained agents, pairwise margins, token counts, timings, peak memory, and evidence snapshots).
+Pass `--context` for public background/source notes, `--confidential-context` for private notes that are never sent to external search or cloud reviewers, `--research` to enable public web verification, and `--trace run.json` to export the full search trace (candidates, parent lineage, retained agents, pairwise margins, token counts, timings, peak memory, resolved `latent_config`, and evidence snapshots).
+
+To control latent stepping explicitly (especially on DGX Spark / CUDA):
+
+```sh
+.venv/bin/conclave "Analyze local vs hosted inference tradeoffs." \
+  --format "strategic memo" --words 800 --audience "CTO" --style "Direct" \
+  --backend torch --latent-topology hybrid-relay --latent-framing think \
+  --latent-only-kv --latent-early-stop --steps 24 --rounds auto
+```
 
 **Solve a quantitative decision problem:**
 
@@ -129,10 +138,10 @@ Conclave synthesizes several lines of inference-time reasoning and evaluation re
 
 Conclave implements Equations 2 and 4–6 of SwarmEvolve directly on top of local transformer backbones:
 
-1. **Output-to-Input Ridge Alignment (Eq. 2):** Before the first latent run on a checkpoint, Conclave fits a ridge-regularized linear map $W = (E_{\text{out}}^\top E_{\text{out}} + \rho I)^{-1} E_{\text{out}}^\top E_{\text{in}}$ ($\rho = 10^{-3}$) across the vocabulary in chunks, along with the mean input embedding norm $\bar{r}$. The alignment is cached per checkpoint SHA-256 fingerprint under `.swarm-cache/`.
-2. **Continuous Hidden-State Stepping:** Each agent in a swarm receives a distinct editorial focus and steps the transformer backbone for $T$ continuous iterations (default 8). At every step, the final hidden state is projected by $W$, unit-normalized, rescaled to $\bar{r}$, and fed directly back into the model's KV cache — with no vocabulary head or token sampler in the loop.
-3. **Centered Cosine Farthest-Point Selection (Eq. 4):** Each agent trajectory is summarized by its mean latent representation. Conclave mean-centers all agent vectors in the swarm, seeds with the trajectory closest to the swarm centroid, and greedily selects the remaining $k-1$ trajectories (default 3 of 4) that maximize minimum cosine distance — ensuring diverse internal reasoning paths without redundant collapse.
-4. **Rotary KV-Cache Relocation (Eqs. 5–6):** Retained focus-and-latent KV blocks are stitched directly after the shared brief and parent blocks. Because moving a cached block changes its token positions by a uniform shift $\Delta = \text{dest} - \text{origin}$, Conclave rotates cached keys in place by $\Delta$:
+1. **Output-to-Input Alignment (Eq. 2 & MoE Simplex Alignment):** On dense tied/untied checkpoints (such as Qwen3 on MLX), Conclave fits a ridge-regularized linear map $W = (E_{\text{out}}^\top E_{\text{out}} + \rho I)^{-1} E_{\text{out}}^\top E_{\text{in}}$ ($\rho = 10^{-3}$) across the vocabulary in chunks, along with the mean input embedding norm $\bar{r}$, cached per checkpoint SHA-256 fingerprint under `.swarm-cache/`. On untied sparse MoE checkpoints (such as Mistral-Small-4-119B on PyTorch CUDA), Conclave uses `VocabSimplexAligner` — projecting through `lm_head`, taking top-$K$ softmax ($K=32, T=0.7$), and blending real input embeddings so every latent step stays strictly inside the trained embedding manifold and preserves healthy MoE expert routing.
+2. **Assistant / Thinking-Manifold Stepping, Relays & Early Halting:** Each agent receives a distinct editorial focus (or, under `--latent-topology hybrid-relay` / `relay`, executes a 3-stage sequential `Plan → Critique → Refine` relay on a single contiguous growing KV cache with zero inter-stage RoPE rotation). On CUDA/Spark, `--latent-framing auto` automatically opens the model's assistant thinking turn (e.g. `[/INST][THINK]`) before latent stepping so continuous projections sample the reasoning distribution rather than user-turn continuations, and halts steps early (`--latent-early-stop`) when consecutive cosine drift or normalized simplex entropy drops below threshold.
+3. **Centered Cosine Farthest-Point Selection (Eq. 4):** Each parallel agent trajectory is summarized by its mean latent representation. Conclave mean-centers all agent vectors in the swarm, seeds with the trajectory closest to the swarm centroid, and greedily selects the remaining $k-1$ trajectories (default 3 of 4) that maximize minimum cosine distance — ensuring diverse internal reasoning paths without redundant collapse.
+4. **Latent-Only KV Slicing, Deduplication & Rotary Relocation (Eqs. 5–6):** Retained KV blocks are stitched directly after the shared brief and parent blocks. On CUDA/Spark, `--latent-only-kv` strips repeated focus-prompt headers and thinking-boundary tokens, and `--latent-dedup-cosine` (default `0.985`) drops near-duplicate consecutive latent positions before rotating keys in place by $\Delta = \text{dest} - \text{origin}$:
    - On **Qwen3 (MLX)**, standard RoPE rotates the full key tensor.
    - On **Mistral-Small-4 (PyTorch CUDA)**, which uses Multi-Head Latent Attention (MLA), Conclave leaves the compressed content tensor intact and rotates only the decoupled rotary key component under YaRN RoPE.
 
@@ -209,17 +218,23 @@ Run the unit test suite:
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Run the benchmark harness comparing `direct`, `best-of`, `no-latent`, and `latent` search on matched checkpoints and output budgets:
+Run the benchmark harness comparing `direct`, `best-of`, `no-latent`, `mismatched-latent` (causal pairing control running latent agents on an unrelated decoy brief), and `latent` search on matched checkpoints and output budgets:
 
 ```sh
 .venv/bin/python -m swarm_reason.benchmark --case minimax --rounds 1 --swarms 2 > results.jsonl
+
+# Causal pairing audit on DGX Spark / CUDA
+.venv/bin/python -m swarm_reason.benchmark --backend torch \
+  --mode direct --mode no-latent --mode mismatched-latent --mode latent \
+  --latent-topology hybrid-relay --latent-framing think --steps 24 --rounds 2 > spark_audit.jsonl
 ```
 
-The benchmark records elapsed wall-clock time, decoded tokens, latent steps, and pairwise selection outcomes so compute-normalized comparisons are transparent.
+The benchmark records elapsed wall-clock time, decoded tokens, executed latent steps, pairwise selection outcomes, and (when both `latent` and `mismatched-latent` are included) the causal pairing delta (`latent - mismatched-latent`) so compute-normalized comparisons are transparent.
 
 ---
 
 ## References & License
 
 - **SwarmEvolve:** Latent-space alignment, centered cosine farthest-point trajectory selection, and rotary KV-cache transfer implement Equations 2 and 4–6 of [arXiv:2611.08483](https://arxiv.org/pdf/2611.08483).
+- **Causal Auditing of Relayed KV Caches:** The `mismatched-latent` decoy-cache control follows the causal pairing audit methodology of [arXiv:2608.04893](https://arxiv.org/abs/2608.04893).
 - Released under the [MIT License](LICENSE).

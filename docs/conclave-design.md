@@ -69,13 +69,26 @@ At each latent step, the next continuous input embedding is computed by projecti
 
 $$\tilde{e}_{t+1} = \bar{r} \cdot \frac{h_t W}{\max(\|h_t W\|_2, 10^{-12})}$$
 
-- **Implementation:** [`Alignment` in `swarm_reason/latent.py`](../swarm_reason/latent.py) (MLX) and [`swarm_reason/torch_backend.py`](../swarm_reason/torch_backend.py) (PyTorch).
+- **Implementation:** [`Alignment` in `swarm_reason/latent.py`](../swarm_reason/latent.py) (MLX) and [`TorchAligner` in `swarm_reason/torch_backend.py`](../swarm_reason/torch_backend.py) (PyTorch).
 - **Caching:** The fitted `(W, norm)` tensors are atomically cached as `.safetensors` under `.swarm-cache/`, keyed by a SHA-256 fingerprint of `config.json` and the checkpoint's weight file sizes and modification timestamps.
 
-#### Continuous Hidden-State Stepping
+#### In-Manifold Vocabulary-Simplex Alignment (Untied Sparse MoE Checkpoints)
+On untied Mixture-of-Experts checkpoints (such as `Mistral-Small-4-119B`), unconstrained linear ridge projections can push continuous inputs slightly off the model's trained embedding manifold, perturbing MoE expert routing. For MoE and untied PyTorch checkpoints, `TorchBackend` automatically selects [`VocabSimplexAligner`](../swarm_reason/torch_backend.py):
+1. Project $h_t$ through `lm_head`, masking EOS, BOS/PAD, and thinking-boundary tokens (`[THINK]`, `[/THINK]`, `<think>`, `</think>`).
+2. Take the top-$K$ logits ($K = 32$) scaled by temperature $T = 0.7$ and compute the softmax distribution $p_t$.
+3. Return the convex combination $\tilde{e}_{t+1} = \sum_{j=1}^{K} p_{t,j} (E_{\text{in}})_{v_j}$ alongside its normalized entropy $H(p_t) / \log K \in [0, 1]$ at zero extra forward-pass cost.
+
+Because every latent vector is a convex combination of real token embeddings, MoE router entropy and active-expert diversity remain stable across deep rollouts (verified via `check_latent_health`).
+
+#### Assistant / Thinking-Manifold Framing, Sequential Relays & Early Halting
 Each agent in a swarm receives the shared brief KV prefix (and, in revision rounds, at most one parent draft) plus a distinct editorial focus prompt from `writing.FOCUSES` (e.g., structural alternatives, reader-centric gap detection, fact-vs-assumption audit, concrete detail, counter-perspective, voice/pacing, ending alignment).
 
-The agent then advances the transformer backbone for $T$ continuous steps (default `steps=8`). Because neither the vocabulary head (`lm_head`) nor a token sampler executes during these steps, agents explore internal representations at lower latency and without premature lexical commitment.
+Conclave supports four latent-execution controls (resolved automatically to Spark-optimized defaults on `TorchBackend` and configurable via CLI flags or `Options`):
+
+1. **Assistant / Thinking-Turn Framing (`--latent-framing auto|think|user`):** On `TorchBackend` (`auto` → `think`), Conclave closes the user prompt with the checkpoint's assistant thinking opener (e.g. `[/INST][THINK]` on Mistral-4 or `<|im_start|>assistant\n<think>\n` on Qwen3) before latent stepping so continuous projections sample the assistant's trained reasoning distribution rather than user-turn continuations. Boundary tokens are stripped during block extraction so they never leak into the writer's decode prefix.
+2. **Sequential Latent Relays (`--latent-topology parallel|hybrid-relay|relay`):** While `parallel` runs $N$ independent agents per swarm, `hybrid-relay` runs `derive` and `challenge` as 3-stage sequential latent relays (`Plan → Critique → Refine`, or `Audit → Counter → Repair` when `challenge` revises a parent draft) on a single contiguous growing KV cache — eliminating inter-stage RoPE rotation and batching across relay swarms in `reason_relay_batch` while keeping `synthesize` and `explore` parallel for breadth.
+3. **Latent-Only KV Slicing & Step Deduplication (`--latent-only-kv`, `--latent-dedup-cosine`):** On CUDA/Spark (`latent_only_kv=True`, `dedup_cosine=0.985` by default), extracted agent blocks retain only continuous latent KV positions (dropping repeated focus-prompt headers and thinking boundary tokens) and prune consecutive latent steps whose hidden-state cosine similarity meets or exceeds the threshold, applying exact RoPE deltas so the compacted block remains rotary-contiguous. This preserves KV headroom under the `8 GiB` batched decode cap.
+4. **Simplex-Entropy & Cosine-Drift Early Halting (`--latent-early-stop`):** After `latent_min_steps` (default `4`), an agent halts early if consecutive cosine drift $1 - \hat{h}_t^\top \hat{h}_{t-1} < 0.015$ or normalized top-$K$ simplex entropy drops below `0.15` for two consecutive steps, trimming wasted steps on straightforward briefs while preventing representation collapse. Actual executed steps are tracked per trace in `Result.latent_agent_steps`.
 
 #### Centered Cosine Farthest-Point Selection (Equation 4)
 After $T$ latent steps, each agent $i \in \{1, \dots, N\}$ is represented by its mean latent vector $\mu_i \in \mathbb{R}^d$. To keep the $k$ most complementary trajectories (default `keep=3` of `agents=4`) while discarding redundant collapses:
@@ -196,7 +209,8 @@ Designed for high-memory single-GPU and unified-memory NVIDIA systems (such as *
 - **Streaming Packed-INT4 Loader (`packed_int4.py`):** Loads `compressed-tensors` symmetric 4-bit weights packed 8-per-int32 directly onto GPU for both dense linear layers and 3D Mixture-of-Experts weights, skipping unused vision-tower shards in multimodal wrapper configs (`Mistral3Config` wrapping `Mistral4Config`).
 - **Fused Triton W4A16 Kernels (`triton_w4a16.py`):** Eliminates intermediate BF16 dequantization buffers and host-device synchronizations using a Split-K W4A16 GEMV kernel for single-token decode (`M=1`) and tiled MoE kernels for micro-batched latent stepping (`M <= 16`).
 - **EAGLE-3 & Prompt-Lookup Speculative Decoding (`eagle3.py`):** Pairs a 2-layer EAGLE-3 speculative draft head (sharing target embeddings and `lm_head`, with calibration gating) alongside a zero-cost n-gram `PromptLookupIndex` for fast revision decoding.
-- **Memory Co-Residency:** Automatically reserves headroom when a local CoT judge is configured alongside the CUDA backend (`set_per_process_memory_fraction`).
+- **Spark Latent Defaults & Studio Preset:** `TorchBackend` auto-resolves assistant/`[THINK]` latent framing, latent-only KV slicing, consecutive-step cosine deduplication (`0.985`), and free simplex-entropy + cosine-drift early halting (`studio.py` also exposes a `spark` preset combining `steps=24` with `latent_topology="hybrid-relay"`).
+- **Memory Co-Residency:** Automatically reserves headroom when a local CoT judge is configured alongside the CUDA backend (`set_per_process_memory_fraction`) and packs batched decodes under an `8 GiB` KV ceiling (`_pack_decode_chunks`).
 
 ---
 
@@ -213,14 +227,15 @@ Designed for high-memory single-GPU and unified-memory NVIDIA systems (such as *
 
 ## 6. Evaluation & Benchmarking Methodology
 
-Conclave ships with a reproducible CLI benchmark harness (`swarm_reason/benchmark.py`) comparing four search modes under identical checkpoints, briefs, and per-draft output limits:
+Conclave ships with a reproducible CLI benchmark harness (`swarm_reason/benchmark.py`) comparing five search modes under identical checkpoints, briefs, and per-draft output limits:
 
 | Mode | Description |
 |---|---|
 | `direct` | Single-pass direct generation baseline. |
 | `best-of` | Independent sampled drafts ranked by the same order-debiased pairwise reviewer. |
 | `no-latent` | Multi-swarm evolutionary search without continuous latent stepping (ablation). |
-| `latent` | Full Conclave continuous latent search + farthest-point selection + rotary KV transfer. |
+| `mismatched-latent` | Causal pairing control: latent agents run on an unrelated decoy brief while the writer still receives the real brief, real parents, and decoy latent KV blocks — isolating semantic KV transfer (`latent - mismatched-latent`) from generic cache-perturbation effects. |
+| `latent` | Full Conclave continuous latent search + trajectory selection / sequential relays + rotary KV transfer. |
 
 For rigorous evaluation of open-ended writing quality:
 1. Hold the checkpoint, brief, evidence snapshot, and wall-clock compute budget constant across modes.
@@ -237,4 +252,5 @@ For rigorous evaluation of open-ended writing quality:
 4. **DeepSeek-V2 / Multi-Head Latent Attention (DeepSeek-AI, 2024):** Decoupled compressed KV latent and rotary key architecture informing Conclave's MLA cache relocation. [arXiv:2405.04434](https://arxiv.org/abs/2405.04434)
 5. **EAGLE-3 (Li et al., 2025):** Lightweight multi-layer feature-fusion speculative drafting adapted in `eagle3.py`. [arXiv:2503.01840](https://arxiv.org/abs/2503.01840)
 6. **Position Bias in LLM-as-a-Judge (Zheng et al., 2023; Wang et al., 2023):** Motivation for bi-directional `(A, B)` / `(B, A)` pairwise scoring to cancel order effects. [arXiv:2306.05685](https://arxiv.org/abs/2306.05685) · [arXiv:2305.17926](https://arxiv.org/abs/2305.17926)
-7. **Value of Information & Statistical Decision Theory (Raiffa & Schlaifer, 1961):** Bayesian contingent policies and break-even observation fees implemented in exact rational arithmetic in `decision.py`.
+7. **Causal Auditing of Relayed KV Caches (Cheng et al., 2026):** Mismatched/decoy KV-cache controls separating generic cache-perturbation effects from true semantic pairing transfer in private-information regimes (`mismatched-latent` mode). [arXiv:2608.04893](https://arxiv.org/abs/2608.04893)
+8. **Value of Information & Statistical Decision Theory (Raiffa & Schlaifer, 1961):** Bayesian contingent policies and break-even observation fees implemented in exact rational arithmetic in `decision.py`.
