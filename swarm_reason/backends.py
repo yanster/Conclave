@@ -103,6 +103,28 @@ class ModelBackend(Protocol):
         focus_ids_list: Sequence[Sequence[int]],
         steps: int,
         *,
+        latent_framing: str = "user",
+        latent_only: bool = False,
+        early_stop: bool = False,
+        min_steps: int = 4,
+        drift_threshold: float = 0.015,
+        entropy_threshold: float = 0.15,
+        dedup_cosine: float | None = None,
+        stop_event: Any = None,
+    ) -> list[Any]: ...
+    def reason_relay_batch(
+        self,
+        prefixes: Sequence[Sequence[Any]],
+        stage_focus_ids_list: Sequence[Sequence[Sequence[int]]],
+        stage_steps: Sequence[int],
+        *,
+        latent_framing: str = "user",
+        latent_only: bool = False,
+        early_stop: bool = False,
+        min_steps: int = 4,
+        drift_threshold: float = 0.015,
+        entropy_threshold: float = 0.15,
+        dedup_cosine: float | None = None,
         stop_event: Any = None,
     ) -> list[Any]: ...
     def decode(
@@ -254,22 +276,101 @@ class MlxBackend:
         prefill(self.model.model, cache, ids)
         return Block.from_cache(cache, start)
 
+    def latent_think_prefix_ids(self) -> list[int]:
+        marker = "__SWARM_PROBLEM_CONTENT__"
+        template = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": marker}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=True,
+        )
+        return self.encode(template.split(marker, 1)[1])
+
     def reason_batch(
         self,
         prefixes: Sequence[Sequence[Any]],
         focus_ids_list: Sequence[Sequence[int]],
         steps: int,
         *,
+        latent_framing: str = "user",
+        latent_only: bool = False,
+        early_stop: bool = False,
+        min_steps: int = 4,
+        drift_threshold: float = 0.015,
+        entropy_threshold: float = 0.15,
+        dedup_cosine: float | None = None,
         stop_event: Any = None,
     ) -> list[Any]:
         from .latent import assemble, reason
 
+        open_ids = self.latent_think_prefix_ids() if latent_framing == "think" else []
         traces = []
         for pref, ids in zip(prefixes, focus_ids_list):
             if stop_event is not None and stop_event.is_set():
                 raise RunCancelled("Run stopped.")
-            self.check_length(sum(b.length for b in pref) + len(ids) + steps)
-            traces.append(reason(self.model.model, self.alignment, assemble(self.model, pref), ids, steps))
+            self.check_length(sum(b.length for b in pref) + len(ids) + len(open_ids) + steps)
+            traces.append(
+                reason(
+                    self.model.model,
+                    self.alignment,
+                    assemble(self.model, pref),
+                    ids,
+                    steps,
+                    open_ids=open_ids,
+                    latent_only=latent_only,
+                    early_stop=early_stop,
+                    min_steps=min_steps,
+                    drift_threshold=drift_threshold,
+                )
+            )
+        return traces
+
+    def reason_relay_batch(
+        self,
+        prefixes: Sequence[Sequence[Any]],
+        stage_focus_ids_list: Sequence[Sequence[Sequence[int]]],
+        stage_steps: Sequence[int],
+        *,
+        latent_framing: str = "user",
+        latent_only: bool = False,
+        early_stop: bool = False,
+        min_steps: int = 4,
+        drift_threshold: float = 0.015,
+        entropy_threshold: float = 0.15,
+        dedup_cosine: float | None = None,
+        stop_event: Any = None,
+    ) -> list[Any]:
+        from .latent import Block, Trace, assemble, reason
+
+        mx = self._mx
+        open_ids = self.latent_think_prefix_ids() if latent_framing == "think" else []
+        traces = []
+        for pref, row_stages in zip(prefixes, stage_focus_ids_list):
+            if stop_event is not None and stop_event.is_set():
+                raise RunCancelled("Run stopped.")
+            extra = sum(len(f) + len(open_ids) for f in row_stages) + sum(stage_steps)
+            self.check_length(sum(b.length for b in pref) + extra)
+            cache = assemble(self.model, pref)
+            start = cache[0].offset
+            means = []
+            steps_used = 0
+            for f_ids, n_steps in zip(row_stages, stage_steps):
+                tr = reason(
+                    self.model.model,
+                    self.alignment,
+                    cache,
+                    f_ids,
+                    n_steps,
+                    open_ids=open_ids,
+                    latent_only=True,
+                    early_stop=early_stop,
+                    min_steps=min_steps,
+                    drift_threshold=drift_threshold,
+                )
+                means.append(tr.mean * max(1, tr.steps_used))
+                steps_used += max(1, tr.steps_used)
+            mean = sum(means) / max(1, steps_used) if means else mx.zeros((self.model.args.hidden_size,))
+            traces.append(Trace(Block.from_cache(cache, start), mean, steps_used=steps_used))
         return traces
 
     def _logits(self, hidden):

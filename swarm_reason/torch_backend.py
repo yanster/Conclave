@@ -213,6 +213,7 @@ class TorchBlock:
 class TorchTrace:
     block: TorchBlock
     mean: np.ndarray
+    steps_used: int = 0
 
 
 @dataclass
@@ -254,7 +255,8 @@ class VocabSimplexAligner:
         self.temperature = max(1e-3, float(temperature))
         self.forbid_ids = tuple(sorted({int(i) for i in forbid_ids if i is not None and int(i) >= 0}))
 
-    def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
+    def project_with_entropy(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project hidden state into the top-K embedding simplex and return normalized entropy in [0, 1]."""
         orig_dtype = hidden.dtype
         logits = self.out_mod(hidden).float()
         if self.forbid_ids:
@@ -265,9 +267,40 @@ class VocabSimplexAligner:
         k = min(self.top_k, int(logits.shape[-1]))
         vals, idxs = torch.topk(logits / self.temperature, k=k, dim=-1)
         probs = torch.softmax(vals, dim=-1)
+        ent = -(probs * probs.clamp(min=1e-9).log()).sum(dim=-1)
+        max_ent = math.log(k) if k > 1 else 1.0
+        norm_ent = (ent / max_ent).reshape(hidden.shape[0])
         embs = self.embed_mod(idxs).float()
         blended = torch.sum(probs.unsqueeze(-1) * embs, dim=-2)
-        return blended.to(dtype=orig_dtype)
+        return blended.to(dtype=orig_dtype), norm_ent
+
+    def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
+        blended, _ = self.project_with_entropy(hidden)
+        return blended
+
+
+def _align_with_metrics(
+    aligner: TorchAligner | VocabSimplexAligner,
+    hidden: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if isinstance(aligner, VocabSimplexAligner):
+        return aligner.project_with_entropy(hidden)
+    return aligner(hidden), None
+
+
+def _select_dedup_indices(unit_vecs: Sequence[torch.Tensor], threshold: float | None) -> list[int]:
+    """Keep step 0 and every subsequent latent step whose cosine similarity to the last kept step is < threshold."""
+    n = len(unit_vecs)
+    if n <= 1 or threshold is None or threshold <= 0.0 or threshold >= 1.0:
+        return list(range(n))
+    kept = [0]
+    last = unit_vecs[0]
+    for idx in range(1, n):
+        sim = float(torch.dot(unit_vecs[idx], last).item())
+        if sim < threshold:
+            kept.append(idx)
+            last = unit_vecs[idx]
+    return kept
 
 
 def _pack_decode_chunks(
@@ -640,6 +673,8 @@ class TorchBackend:
             }
         )
         self._aligner: TorchAligner | VocabSimplexAligner | None = None
+        self._latent_think_ids: list[int] | None = None
+        self._latent_relay_sep_ids: list[int] | None = None
         self._rng = np.random.default_rng(7)
         self.eagle_drafter: Mistral4EagleDrafter | None = None
 
@@ -721,6 +756,55 @@ class TorchBackend:
             return "", "\n"
         prefix, suffix = template.split(marker, 1)
         return prefix, suffix
+
+    def latent_think_prefix_ids(self) -> list[int]:
+        """Assistant-turn + thinking-open tokens so continuous latent steps sample the reasoning manifold."""
+        if self._latent_think_ids is not None:
+            return list(self._latent_think_ids)
+        marker = "__SWARM_PROBLEM_CONTENT__"
+        messages = [{"role": "user", "content": marker}]
+        template = None
+        for kwargs in (
+            {"reasoning_effort": "high"},
+            {"enable_thinking": True},
+            {},
+        ):
+            try:
+                template = self.tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True, **kwargs
+                )
+                break
+            except TypeError:
+                continue
+        if not template or marker not in template:
+            self._latent_think_ids = []
+            return []
+        think_suffix = template.split(marker, 1)[1]
+        # If the template didn't emit a thinking opener, append the model's native single-token opener when present.
+        if "[THINK]" not in think_suffix and "<think>" not in think_suffix:
+            if len(self.encode("[THINK]")) == 1:
+                think_suffix = think_suffix + "[THINK]"
+            elif len(self.encode("<think>")) == 1:
+                think_suffix = think_suffix + "<think>\n"
+        self._latent_think_ids = self.encode(think_suffix)
+        return list(self._latent_think_ids)
+
+    def latent_relay_transition_ids(self) -> list[int]:
+        """Turn boundary separating sequential latent relay stages (closes thinking + opens next role prompt)."""
+        if self._latent_relay_sep_ids is not None:
+            return list(self._latent_relay_sep_ids)
+        prefix, _ = self.chat_template_parts()
+        close_tag = ""
+        if len(self.encode("[/THINK]")) == 1:
+            close_tag = "[/THINK]"
+        elif len(self.encode("</think>")) == 1:
+            close_tag = "</think>"
+        # Strip leading BOS if present in prefix so mid-sequence relay transitions stay clean.
+        bos = getattr(self.tokenizer, "bos_token", None) or ""
+        user_open = prefix[len(bos):] if (bos and prefix.startswith(bos)) else prefix
+        sep_text = f"{close_tag}\n{user_open}" if (close_tag or user_open) else "\n\n"
+        self._latent_relay_sep_ids = self.encode(sep_text)
+        return list(self._latent_relay_sep_ids)
 
     def check_length(self, length: int) -> None:
         if length > self.context_length:
@@ -950,25 +1034,162 @@ class TorchBackend:
         del cache
         return blk
 
-    def reason_batch(
+    def _prefill_batched_stage(
+        self,
+        batch_cache: PreallocDynamicCache,
+        attn_mask: torch.Tensor,
+        cur_pos: list[int],
+        ids_list: Sequence[Sequence[int]],
+        *,
+        chunk: int = 512,
+        stop_event: Any = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Chunked batched prefill appending a variable-length stage prompt onto an existing cache + mask."""
+        b_size = len(ids_list)
+        seq_lens = [len(ids) for ids in ids_list]
+        max_seq = max(seq_lens)
+        cache_start = batch_cache.get_seq_length()
+        stage_ids = torch.zeros((b_size, max_seq), dtype=torch.long, device=self.device)
+        stage_mask = torch.zeros((b_size, max_seq), dtype=torch.long, device=self.device)
+        stage_pos = torch.zeros((b_size, max_seq), dtype=torch.long, device=self.device)
+        for row_i, seq in enumerate(ids_list):
+            sl = len(seq)
+            if sl > 0:
+                stage_ids[row_i, :sl] = torch.tensor(seq, dtype=torch.long, device=self.device)
+                stage_mask[row_i, :sl] = 1
+            stage_pos[row_i, :] = torch.arange(cur_pos[row_i], cur_pos[row_i] + max_seq, dtype=torch.long, device=self.device)
+
+        full_mask = torch.cat([attn_mask, stage_mask], dim=1)
+        h_last = torch.empty((b_size, 1, self.hidden_size), dtype=self.dtype, device=self.device)
+        with torch.no_grad():
+            for off in range(0, max_seq, chunk):
+                _check_stop(stop_event)
+                end = min(off + chunk, max_seq)
+                out = self.model.model(
+                    input_ids=stage_ids[:, off:end],
+                    attention_mask=full_mask[:, : cache_start + end],
+                    position_ids=stage_pos[:, off:end],
+                    past_key_values=batch_cache,
+                    use_cache=True,
+                )
+                hs = out.last_hidden_state
+                for row_i, sl in enumerate(seq_lens):
+                    target = sl - 1
+                    if off <= target < end:
+                        h_last[row_i, 0, :] = hs[row_i, target - off, :]
+        return h_last, full_mask, cache_start
+
+    @staticmethod
+    def _coalesce_step_runs(step_records: Sequence[tuple[int, int]], kept_indices: Sequence[int]) -> list[tuple[int, int, int]]:
+        """Coalesce kept `(cache_col, rot_pos)` latent steps into contiguous `(col_start, length, rot_start)` runs."""
+        if not kept_indices:
+            return []
+        runs: list[tuple[int, int, int]] = []
+        run_col, run_rot = step_records[kept_indices[0]]
+        run_len = 1
+        for idx in kept_indices[1:]:
+            col, rot = step_records[idx]
+            if col == run_col + run_len and rot == run_rot + run_len:
+                run_len += 1
+            else:
+                runs.append((run_col, run_len, run_rot))
+                run_col, run_rot, run_len = col, rot, 1
+        runs.append((run_col, run_len, run_rot))
+        return runs
+
+    def _pack_row_kv_segments(
+        self,
+        cache: DynamicCache,
+        row_i: int,
+        segments: Sequence[tuple[int, int, int]],
+    ) -> TorchBlock:
+        """Extract `(cache_col, length, rot_origin)` segments into one RoPE-contiguous `TorchBlock`."""
+        non_empty = [(col, length, rot) for col, length, rot in segments if length > 0]
+        if not non_empty:
+            return TorchBlock(origin=0, keys=[], values=[])
+        target_origin = non_empty[0][2]
+        ks_row: list[torch.Tensor] = []
+        vs_row: list[torch.Tensor] = []
+        for layer_idx in range(self.num_layers):
+            bk, bv = _get_layer_kv(cache, layer_idx)
+            k_parts: list[torch.Tensor] = []
+            v_parts: list[torch.Tensor] = []
+            cursor = 0
+            for col, length, rot_orig in non_empty:
+                k_seg = bk[row_i : row_i + 1, :, col : col + length, :]
+                v_seg = bv[row_i : row_i + 1, :, col : col + length, :]
+                delta = (target_origin + cursor) - rot_orig
+                if delta != 0:
+                    k_seg = rotate_cached_keys_torch(
+                        k_seg,
+                        delta,
+                        rope_theta=self.rope_theta,
+                        partial_rotary_factor=self.partial_rotary_factor,
+                        inv_freq=self.rope_inv_freq,
+                        rope_slice_start=self.rope_slice_start,
+                    )
+                k_parts.append(k_seg)
+                v_parts.append(v_seg)
+                cursor += length
+            k_cat = k_parts[0].contiguous().clone() if len(k_parts) == 1 else torch.cat(k_parts, dim=2).contiguous().clone()
+            v_cat = v_parts[0].contiguous().clone() if len(v_parts) == 1 else torch.cat(v_parts, dim=2).contiguous().clone()
+            ks_row.append(k_cat)
+            vs_row.append(v_cat)
+        return TorchBlock(origin=target_origin, keys=ks_row, values=vs_row)
+
+    def reason_relay_batch(
         self,
         prefixes: Sequence[Sequence[TorchBlock]],
-        focus_ids_list: Sequence[Sequence[int]],
-        steps: int,
+        stage_focus_ids_list: Sequence[Sequence[Sequence[int]]],
+        stage_steps: Sequence[int],
         *,
+        latent_framing: str = "user",
+        latent_only: bool = False,
+        early_stop: bool = False,
+        min_steps: int = 4,
+        drift_threshold: float = 0.015,
+        entropy_threshold: float = 0.15,
+        dedup_cosine: float | None = None,
         stop_event: Any = None,
     ) -> list[TorchTrace]:
-        """Run latent reasoning trajectories in left-padded GPU microbatches."""
-        if steps < 1:
-            raise ValueError("Latent reasoning requires at least one step")
-        if len(prefixes) != len(focus_ids_list):
-            raise ValueError("prefixes and focus_ids_list must have equal length")
+        """Run batched single- or multi-stage sequential latent relays in GPU microbatches.
+
+        Each row executes `len(stage_steps)` sequential stages on the same growing KV cache (zero
+        inter-stage RoPE rotation). Supports assistant/`[THINK]` framing, free simplex-entropy +
+        cosine-drift early halting, latent-only KV slicing, and RoPE-consistent step deduplication.
+        """
+        if not stage_steps or any(s < 1 for s in stage_steps):
+            raise ValueError("Latent reasoning requires at least one step per stage")
+        if len(prefixes) != len(stage_focus_ids_list):
+            raise ValueError("prefixes and stage_focus_ids_list must have equal length")
+        if latent_framing not in ("user", "think"):
+            raise ValueError("latent_framing must be 'user' or 'think'")
+        num_stages = len(stage_steps)
+        for row_stages in stage_focus_ids_list:
+            if len(row_stages) != num_stages:
+                raise ValueError("Every row must provide focus prompts for every relay stage")
+            if any(not f for f in row_stages):
+                raise ValueError("Focus prompt must encode to at least one token")
+
+        open_ids = self.latent_think_prefix_ids() if latent_framing == "think" else []
+        sep_ids = self.latent_relay_transition_ids() if (latent_framing == "think" and num_stages > 1) else []
+        open_len = len(open_ids)
+        sep_len = len(sep_ids)
+        total_step_cap = sum(stage_steps)
 
         traces: list[TorchTrace] = []
         total = len(prefixes)
         max_est = max(
-            (sum(b.length for b in p) + len(f) + steps + 16 for p, f in zip(prefixes, focus_ids_list)),
-            default=steps + 16,
+            (
+                sum(b.length for b in p)
+                + sum(len(f) for f in row_stages)
+                + num_stages * open_len
+                + max(0, num_stages - 1) * sep_len
+                + total_step_cap
+                + 16
+                for p, row_stages in zip(prefixes, stage_focus_ids_list)
+            ),
+            default=total_step_cap + 16,
         )
         mb = self._safe_batch_size(max_est, self.micro_batch_size)
         aligner = self.aligner
@@ -976,98 +1197,221 @@ class TorchBackend:
         for start in range(0, total, mb):
             _check_stop(stop_event)
             chunk_pref = prefixes[start : min(start + mb, total)]
-            chunk_foc = [list(f) for f in focus_ids_list[start : min(start + mb, total)]]
-            if any(not f for f in chunk_foc):
-                raise ValueError("Focus prompt must encode to at least one token")
+            chunk_stages = [[list(f) for f in row_st] for row_st in stage_focus_ids_list[start : min(start + mb, total)]]
             b_size = len(chunk_pref)
 
             if b_size == 1:
                 pref_blocks = chunk_pref[0]
-                f_ids = chunk_foc[0]
+                row_stages = chunk_stages[0]
                 pref_len = sum(b.length for b in pref_blocks)
-                self.check_length(pref_len + len(f_ids) + steps)
-                cache = self._assemble(pref_blocks, extra_capacity=len(f_ids) + steps + 16)
-                hidden = self._prefill(cache, f_ids, stop_event=stop_event)
+                extra_tokens = (
+                    sum(len(f) for f in row_stages)
+                    + num_stages * open_len
+                    + max(0, num_stages - 1) * sep_len
+                    + total_step_cap
+                )
+                self.check_length(pref_len + extra_tokens)
+                cache = self._assemble(pref_blocks, extra_capacity=extra_tokens + 16)
                 h_sum = torch.zeros((self.hidden_size,), dtype=torch.float32, device=self.device)
-                cur_pos = pref_len + len(f_ids)
+                total_steps_used = 0
+                cur_pos = pref_len
+                segments: list[tuple[int, int, int]] = []
+
                 with torch.no_grad():
-                    for step in range(steps):
+                    for st_idx, n_steps in enumerate(stage_steps):
                         _check_stop(stop_event)
-                        emb = aligner(hidden)
-                        pos = torch.tensor([[cur_pos + step]], dtype=torch.long, device=self.device)
-                        out = self.model.model(
-                            inputs_embeds=emb,
-                            position_ids=pos,
-                            past_key_values=cache,
-                            use_cache=True,
-                        )
-                        hidden = out.last_hidden_state
-                        h_sum.add_(hidden[0, 0, :].float())
-                block = self._extract_block(cache, pref_len)
-                mean_np = (h_sum / float(steps)).cpu().numpy().astype(np.float32)
-                traces.append(TorchTrace(block=block, mean=mean_np))
-                del cache, hidden, h_sum
+                        f_ids = row_stages[st_idx]
+                        prefix_sep = sep_ids if (st_idx > 0 and sep_len > 0) else []
+                        stage_prompt = prefix_sep + f_ids + open_ids
+                        foc_col = cache.get_seq_length() + len(prefix_sep)
+                        foc_rot = cur_pos + len(prefix_sep)
+                        hidden = self._prefill(cache, stage_prompt, stop_event=stop_event)
+                        cur_pos += len(stage_prompt)
+                        if not latent_only:
+                            segments.append((foc_col, len(f_ids), foc_rot))
+
+                        prev_unit: torch.Tensor | None = None
+                        stable_streak = 0
+                        stage_min = min(max(1, int(min_steps)), n_steps)
+                        step_records: list[tuple[int, int]] = []
+                        step_units: list[torch.Tensor] = []
+
+                        for s in range(n_steps):
+                            _check_stop(stop_event)
+                            emb, norm_ent = _align_with_metrics(aligner, hidden)
+                            col = cache.get_seq_length()
+                            pos = torch.tensor([[cur_pos]], dtype=torch.long, device=self.device)
+                            hidden = self.model.model(
+                                inputs_embeds=emb,
+                                position_ids=pos,
+                                past_key_values=cache,
+                                use_cache=True,
+                            ).last_hidden_state
+                            vec = hidden[0, 0, :].float()
+                            h_sum.add_(vec)
+                            unit = vec / torch.linalg.vector_norm(vec).clamp(min=1e-12)
+                            step_records.append((col, cur_pos))
+                            step_units.append(unit)
+                            cur_pos += 1
+                            total_steps_used += 1
+
+                            if early_stop and (s + 1) >= stage_min:
+                                low_drift = prev_unit is not None and float((1.0 - torch.dot(unit, prev_unit)).item()) < drift_threshold
+                                low_ent = norm_ent is not None and float(norm_ent[0].item()) < entropy_threshold
+                                if low_drift or low_ent:
+                                    stable_streak += 1
+                                else:
+                                    stable_streak = 0
+                                if stable_streak >= 2:
+                                    break
+                            prev_unit = unit
+
+                        kept_idx = _select_dedup_indices(step_units, dedup_cosine)
+                        segments.extend(self._coalesce_step_runs(step_records, kept_idx))
+
+                block = self._pack_row_kv_segments(cache, 0, segments)
+                mean_np = (h_sum / float(max(1, total_steps_used))).cpu().numpy().astype(np.float32)
+                traces.append(TorchTrace(block=block, mean=mean_np, steps_used=total_steps_used))
+                del cache, h_sum
                 continue
 
-            max_foc = max(len(f) for f in chunk_foc)
-            batch_cache, pref_lens, max_pref = self._build_left_padded_cache(
-                chunk_pref, extra_capacity=max_foc + steps + 16
-            )
-            for pl, f_ids in zip(pref_lens, chunk_foc):
-                self.check_length(pl + len(f_ids) + steps)
+            stage_max_lens = [
+                max(len(chunk_stages[i][st]) for i in range(b_size))
+                + open_len
+                + (sep_len if st > 0 else 0)
+                for st in range(num_stages)
+            ]
+            extra_cap = sum(stage_max_lens) + total_step_cap + 16
+            batch_cache, pref_lens, max_pref = self._build_left_padded_cache(chunk_pref, extra_capacity=extra_cap)
+            for row_i, pl in enumerate(pref_lens):
+                row_extra = (
+                    sum(len(f) for f in chunk_stages[row_i])
+                    + num_stages * open_len
+                    + max(0, num_stages - 1) * sep_len
+                    + total_step_cap
+                )
+                self.check_length(pl + row_extra)
 
-            h_cur, attn_mask = self._prefill_batched(
-                batch_cache, chunk_foc, pref_lens, max_pref, stop_event=stop_event
-            )
+            attn_mask = torch.zeros((b_size, max_pref), dtype=torch.long, device=self.device)
+            for row_i, pl in enumerate(pref_lens):
+                if pl > 0:
+                    attn_mask[row_i, max_pref - pl : max_pref] = 1
+
+            cur_pos_list = list(pref_lens)
             h_sum = torch.zeros((b_size, self.hidden_size), dtype=torch.float32, device=self.device)
-            cur_pos = torch.tensor(
-                [pref_lens[i] + len(chunk_foc[i]) for i in range(b_size)],
-                dtype=torch.long,
-                device=self.device,
-            ).unsqueeze(1)
+            total_steps_used = [0] * b_size
+            row_segments: list[list[tuple[int, int, int]]] = [[] for _ in range(b_size)]
 
             with torch.no_grad():
-                for step in range(steps):
+                for st_idx, n_steps in enumerate(stage_steps):
                     _check_stop(stop_event)
-                    emb = aligner(h_cur)
-                    attn_mask = torch.cat(
-                        [attn_mask, torch.ones((b_size, 1), dtype=torch.long, device=self.device)],
-                        dim=1,
+                    prefix_sep = sep_ids if (st_idx > 0 and sep_len > 0) else []
+                    stage_prompts = [prefix_sep + chunk_stages[row_i][st_idx] + open_ids for row_i in range(b_size)]
+                    h_cur, attn_mask, stage_col_start = self._prefill_batched_stage(
+                        batch_cache, attn_mask, cur_pos_list, stage_prompts, stop_event=stop_event
                     )
-                    out_step = self.model.model(
-                        inputs_embeds=emb,
-                        attention_mask=attn_mask,
-                        position_ids=cur_pos + step,
-                        past_key_values=batch_cache,
-                        use_cache=True,
-                    )
-                    h_cur = out_step.last_hidden_state
-                    h_sum.add_(h_cur[:, 0, :].float())
+                    for row_i in range(b_size):
+                        fl = len(chunk_stages[row_i][st_idx])
+                        if not latent_only:
+                            row_segments[row_i].append(
+                                (stage_col_start + len(prefix_sep), fl, cur_pos_list[row_i] + len(prefix_sep))
+                            )
+                        cur_pos_list[row_i] += len(stage_prompts[row_i])
 
-            mean_np = (h_sum / float(steps)).cpu().numpy().astype(np.float32)
-            lat_start = max_pref + max_foc
-            lat_end = lat_start + steps
+                    stopped = [False] * b_size
+                    stable_streak = [0] * b_size
+                    prev_units: list[torch.Tensor | None] = [None] * b_size
+                    stage_records: list[list[tuple[int, int]]] = [[] for _ in range(b_size)]
+                    stage_units: list[list[torch.Tensor]] = [[] for _ in range(b_size)]
+                    stage_min = min(max(1, int(min_steps)), n_steps)
+
+                    for s in range(n_steps):
+                        _check_stop(stop_event)
+                        emb, norm_ent = _align_with_metrics(aligner, h_cur)
+                        col = batch_cache.get_seq_length()
+                        step_mask = torch.tensor(
+                            [[0 if stopped[i] else 1] for i in range(b_size)],
+                            dtype=torch.long,
+                            device=self.device,
+                        )
+                        attn_mask = torch.cat([attn_mask, step_mask], dim=1)
+                        pos_t = torch.tensor(cur_pos_list, dtype=torch.long, device=self.device).unsqueeze(1)
+                        out_step = self.model.model(
+                            inputs_embeds=emb,
+                            attention_mask=attn_mask,
+                            position_ids=pos_t,
+                            past_key_values=batch_cache,
+                            use_cache=True,
+                        )
+                        h_next = out_step.last_hidden_state
+                        for row_i in range(b_size):
+                            if stopped[row_i]:
+                                continue
+                            h_cur[row_i] = h_next[row_i]
+                            vec = h_next[row_i, 0, :].float()
+                            h_sum[row_i].add_(vec)
+                            unit = vec / torch.linalg.vector_norm(vec).clamp(min=1e-12)
+                            stage_records[row_i].append((col, cur_pos_list[row_i]))
+                            stage_units[row_i].append(unit)
+                            cur_pos_list[row_i] += 1
+                            total_steps_used[row_i] += 1
+
+                            if early_stop and (s + 1) >= stage_min:
+                                prev_u = prev_units[row_i]
+                                low_drift = prev_u is not None and float((1.0 - torch.dot(unit, prev_u)).item()) < drift_threshold
+                                low_ent = norm_ent is not None and float(norm_ent[row_i].item()) < entropy_threshold
+                                if low_drift or low_ent:
+                                    stable_streak[row_i] += 1
+                                else:
+                                    stable_streak[row_i] = 0
+                                if stable_streak[row_i] >= 2:
+                                    stopped[row_i] = True
+                            prev_units[row_i] = unit
+
+                        if early_stop and all(stopped):
+                            break
+
+                    for row_i in range(b_size):
+                        kept_idx = _select_dedup_indices(stage_units[row_i], dedup_cosine)
+                        row_segments[row_i].extend(self._coalesce_step_runs(stage_records[row_i], kept_idx))
+
             for row_i in range(b_size):
-                fl = len(chunk_foc[row_i])
-                ks_row: list[torch.Tensor] = []
-                vs_row: list[torch.Tensor] = []
-                for layer_idx in range(self.num_layers):
-                    bk, bv = _get_layer_kv(batch_cache, layer_idx)
-                    k_foc = bk[row_i : row_i + 1, :, max_pref : max_pref + fl, :]
-                    v_foc = bv[row_i : row_i + 1, :, max_pref : max_pref + fl, :]
-                    k_lat = bk[row_i : row_i + 1, :, lat_start:lat_end, :]
-                    v_lat = bv[row_i : row_i + 1, :, lat_start:lat_end, :]
-                    ks_row.append(torch.cat([k_foc, k_lat], dim=2).contiguous().clone())
-                    vs_row.append(torch.cat([v_foc, v_lat], dim=2).contiguous().clone())
-                traces.append(
-                    TorchTrace(
-                        block=TorchBlock(origin=pref_lens[row_i], keys=ks_row, values=vs_row),
-                        mean=mean_np[row_i].copy(),
-                    )
-                )
-            del batch_cache, h_cur, h_sum
+                block = self._pack_row_kv_segments(batch_cache, row_i, row_segments[row_i])
+                mean_np = (h_sum[row_i] / float(max(1, total_steps_used[row_i]))).cpu().numpy().astype(np.float32)
+                traces.append(TorchTrace(block=block, mean=mean_np, steps_used=total_steps_used[row_i]))
+            del batch_cache, h_cur, h_sum, attn_mask
 
         return traces
+
+    def reason_batch(
+        self,
+        prefixes: Sequence[Sequence[TorchBlock]],
+        focus_ids_list: Sequence[Sequence[int]],
+        steps: int,
+        *,
+        latent_framing: str = "user",
+        latent_only: bool = False,
+        early_stop: bool = False,
+        min_steps: int = 4,
+        drift_threshold: float = 0.015,
+        entropy_threshold: float = 0.15,
+        dedup_cosine: float | None = None,
+        stop_event: Any = None,
+    ) -> list[TorchTrace]:
+        """Run single-stage latent reasoning trajectories in left-padded GPU microbatches."""
+        return self.reason_relay_batch(
+            prefixes,
+            [[f] for f in focus_ids_list],
+            [steps],
+            latent_framing=latent_framing,
+            latent_only=latent_only,
+            early_stop=early_stop,
+            min_steps=min_steps,
+            drift_threshold=drift_threshold,
+            entropy_threshold=entropy_threshold,
+            dedup_cosine=dedup_cosine,
+            stop_event=stop_event,
+        )
 
     def decode(
         self,
@@ -1638,11 +1982,18 @@ class TorchBackend:
         _flush_contiguous()
         return scores.margins
 
-    def check_latent_health(self, sample_ids: Sequence[int], steps: int = 8) -> dict[str, Any]:
-        """Verify continuous latent stepping stability and MoE router health (entropy / expert diversity)."""
+    def check_latent_health(
+        self,
+        sample_ids: Sequence[int],
+        steps: int = 8,
+        *,
+        latent_framing: str = "user",
+    ) -> dict[str, Any]:
+        """Verify continuous latent stepping stability, simplex entropy, and MoE router health."""
         n_experts = int(getattr(self.model.config, "n_routed_experts", 0) or 0)
         top_k = int(getattr(self.model.config, "num_experts_per_tok", 2) or 2)
         router_entropies: list[float] = []
+        simplex_entropies: list[float] = []
         active_experts: set[int] = set()
         hooks = []
 
@@ -1661,18 +2012,22 @@ class TorchBackend:
                 if name.endswith(".mlp.gate"):
                     hooks.append(mod.register_forward_hook(_router_hook))
 
+        open_ids = self.latent_think_prefix_ids() if latent_framing == "think" else []
+        prompt_ids = list(sample_ids) + open_ids
         norms: list[float] = []
         drifts: list[float] = []
         all_finite = True
         try:
-            cache = PreallocDynamicCache(extra_capacity=len(sample_ids) + steps + 16)
-            hidden = self._prefill(cache, sample_ids)
+            cache = PreallocDynamicCache(extra_capacity=len(prompt_ids) + steps + 16)
+            hidden = self._prefill(cache, prompt_ids)
             aligner = self.aligner
             prev_vec: torch.Tensor | None = None
-            cur_pos = len(sample_ids)
+            cur_pos = len(prompt_ids)
             with torch.no_grad():
                 for step in range(steps):
-                    emb = aligner(hidden)
+                    emb, norm_ent = _align_with_metrics(aligner, hidden)
+                    if norm_ent is not None:
+                        simplex_entropies.append(float(norm_ent[0].item()))
                     pos = torch.tensor([[cur_pos + step]], dtype=torch.long, device=self.device)
                     hidden = self.model.model(
                         inputs_embeds=emb,
@@ -1698,9 +2053,12 @@ class TorchBackend:
         return {
             "all_finite": all_finite,
             "steps": steps,
+            "latent_framing": latent_framing,
             "hidden_norm_min": min(norms) if norms else 0.0,
             "hidden_norm_max": max(norms) if norms else 0.0,
             "mean_cosine_drift": float(np.mean(drifts)) if drifts else 0.0,
+            "mean_simplex_entropy": float(np.mean(simplex_entropies)) if simplex_entropies else None,
+            "min_simplex_entropy": min(simplex_entropies) if simplex_entropies else None,
             "is_moe": n_experts > 1,
             "n_routed_experts": n_experts,
             "unique_active_experts": len(active_experts),

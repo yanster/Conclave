@@ -335,6 +335,269 @@ class SearchTests(unittest.TestCase):
         self.assertIn("plain qualitative framing or prose notes", memo.writer_instruction)
         self.assertIn("bracketed placeholders", REVIEW)
 
+    def test_split_relay_steps_and_spark_default_resolution(self):
+        from swarm_reason.solver import split_relay_steps
+
+        self.assertEqual(split_relay_steps(24, 3), [8, 8, 8])
+        self.assertEqual(split_relay_steps(8, 3), [3, 3, 2])
+        self.assertEqual(split_relay_steps(2, 3), [1, 1])
+        self.assertEqual(split_relay_steps(1, 3), [1])
+
+        # Torch/CUDA backend auto-resolves Spark defaults (think framing, latent-only KV, early stop, dedup).
+        spark_solver = object.__new__(Solver)
+        spark_solver.backend_name = "CUDA"
+        cfg = spark_solver._resolve_latent_settings(Options(steps=24, latent_topology="hybrid-relay"))
+        self.assertEqual(cfg["framing"], "think")
+        self.assertEqual(cfg["topology"], "hybrid-relay")
+        self.assertTrue(cfg["latent_only"])
+        self.assertTrue(cfg["early_stop"])
+        self.assertEqual(cfg["dedup_cosine"], 0.985)
+
+        # Explicit overrides work cleanly, including disabling dedup with 0.0.
+        cfg_override = spark_solver._resolve_latent_settings(
+            Options(steps=24, latent_framing="user", latent_only_kv=False, latent_early_stop=False, latent_dedup_cosine=0.0)
+        )
+        self.assertEqual(cfg_override["framing"], "user")
+        self.assertFalse(cfg_override["latent_only"])
+        self.assertFalse(cfg_override["early_stop"])
+        self.assertIsNone(cfg_override["dedup_cosine"])
+
+        # MLX / legacy keeps conservative defaults unless opted in.
+        mlx_solver = object.__new__(Solver)
+        mlx_solver.backend_name = "MLX"
+        mlx_cfg = mlx_solver._resolve_latent_settings(Options(steps=8))
+        self.assertEqual(mlx_cfg["framing"], "user")
+        self.assertFalse(mlx_cfg["latent_only"])
+        self.assertFalse(mlx_cfg["early_stop"])
+        self.assertIsNone(mlx_cfg["dedup_cosine"])
+
+        with self.assertRaises(ValueError):
+            Options(latent_framing="invalid")
+        with self.assertRaises(ValueError):
+            Options(latent_topology="mesh")
+        with self.assertRaises(ValueError):
+            Options(latent_entropy_threshold=1.5)
+
+    def test_hybrid_relay_routes_derive_and_challenge_to_sequential_relay_with_spark_settings(self):
+        import numpy as np
+
+        relay_calls = []
+        parallel_calls = []
+        released = []
+
+        class _FakeSparkBackend:
+            backend_name = "CUDA"
+            model_id = "fake-mistral4"
+            checkpoint_path = "."
+            context_length = 32768
+
+            def encode(self, text):
+                return [ord(c) % 97 + 3 for c in text] or [3]
+
+            def chat_template_parts(self):
+                return "<s>[INST]", "[/INST]"
+
+            def check_length(self, length):
+                pass
+
+            def seed(self, value):
+                pass
+
+            def reset_peak_memory(self):
+                pass
+
+            def peak_memory_bytes(self):
+                return 1234
+
+            def clear_cache(self):
+                pass
+
+            def release_block(self, block):
+                released.append(getattr(block, "tag", "unknown"))
+
+            def append(self, blocks, ids):
+                return SimpleNamespace(length=len(ids), tag="brief" if not blocks else "parent")
+
+            def reason_batch(self, prefixes, focus_ids_list, steps, **kwargs):
+                parallel_calls.append((len(prefixes), steps, kwargs))
+                return [
+                    SimpleNamespace(
+                        block=SimpleNamespace(length=5, tag=f"par_{i}"),
+                        mean=np.eye(max(4, len(prefixes)), dtype=np.float32)[i % max(4, len(prefixes))],
+                        steps_used=max(1, steps - 2),
+                    )
+                    for i in range(len(prefixes))
+                ]
+
+            def reason_relay_batch(self, prefixes, stage_focus_ids_list, stage_steps, **kwargs):
+                relay_calls.append((prefixes, stage_focus_ids_list, list(stage_steps), kwargs))
+                return [
+                    SimpleNamespace(
+                        block=SimpleNamespace(length=sum(stage_steps), tag=f"rel_{i}"),
+                        mean=np.ones(4, dtype=np.float32),
+                        steps_used=sum(stage_steps) - 3,
+                    )
+                    for i in range(len(prefixes))
+                ]
+
+            def decode_batch(self, blocks_list, ids_list, max_tokens, temperatures, **kwargs):
+                self._call_n = getattr(self, "_call_n", 0) + 1
+                return [
+                    (f"# Draft R{self._call_n} G{i}\n\n" + f"alpha{self._call_n}{i} " * 12, 50, 20, False)
+                    for i in range(len(blocks_list))
+                ]
+
+            def compare_pairs_batch(self, brief, pairs, steps, instruction, suffix, **kwargs):
+                return [1.0 for _ in pairs]
+
+        backend = _FakeSparkBackend()
+        solver = Solver(backend_instance=backend)
+        brief = WritingBrief("Fund AI team", 12, "CEO", "Direct", "strategic memo")
+        events = []
+        res = solver.solve(
+            brief,
+            Options(
+                rounds=2,
+                swarms=4,
+                agents=4,
+                keep=2,
+                steps=12,
+                review_steps=0,
+                latent_topology="hybrid-relay",
+            ),
+            on_activity=events.append,
+        )
+        # Round 1 & Round 2 each route derive+challenge (2 swarms) into ONE batched relay call (3 stages: [4, 4, 4])
+        # and synthesize+explore (2 swarms × 4 agents = 8) into ONE batched parallel call.
+        self.assertEqual(len(relay_calls), 2)
+        self.assertEqual(len(parallel_calls), 2)
+        for prefixes, stage_focuses, st_steps, kwargs in relay_calls:
+            self.assertEqual(len(prefixes), 2)
+            self.assertEqual(st_steps, [4, 4, 4])
+            self.assertEqual(kwargs["latent_framing"], "think")
+            self.assertTrue(kwargs["latent_only"])
+            self.assertTrue(kwargs["early_stop"])
+            self.assertEqual(kwargs["dedup_cosine"], 0.985)
+        # Round 2 challenge relay switches to audit/counter/repair stages.
+        r2_plans = [e for e in events if e["kind"] == "plan" and e["round"] == 2]
+        self.assertEqual(r2_plans[0].get("topology"), "relay")
+        self.assertEqual(r2_plans[1].get("topology"), "relay")
+        self.assertEqual([a["stage"] for a in r2_plans[1]["agents"]], ["audit", "counter", "repair"])
+        self.assertNotIn("topology", r2_plans[2])
+        self.assertNotIn("topology", r2_plans[3])
+        # Exact early-stopped steps_used are accumulated: per round = 8*(12-2) + 2*(12-3) = 98 -> 196 across 2 rounds.
+        self.assertEqual(res.latent_agent_steps, 196)
+        self.assertEqual(res.configuration["latent_config"]["framing"], "think")
+        self.assertEqual(res.configuration["latent_config"]["topology"], "hybrid-relay")
+
+    def test_mismatched_latent_causal_control_isolates_agents_on_decoy_brief_while_writer_uses_real_brief(self):
+        import numpy as np
+
+        seen_agent_prefixes = []
+        seen_writer_blocks = []
+        released = []
+
+        class _AuditBackend:
+            backend_name = "CUDA"
+            model_id = "fake-mistral4"
+            checkpoint_path = "."
+            context_length = 32768
+
+            def encode(self, text):
+                return list(text)
+
+            def chat_template_parts(self):
+                return "<s>[INST]", "[/INST]"
+
+            def check_length(self, length):
+                pass
+
+            def seed(self, value):
+                pass
+
+            def reset_peak_memory(self):
+                pass
+
+            def peak_memory_bytes(self):
+                return 0
+
+            def clear_cache(self):
+                pass
+
+            def release_block(self, block):
+                released.append(block.tag)
+
+            def append(self, blocks, ids):
+                text = "".join(ids)
+                if "mandolin" in text:
+                    tag = "decoy_brief"
+                elif not blocks:
+                    tag = "real_brief"
+                else:
+                    tag = "real_parent"
+                return SimpleNamespace(length=len(ids), tag=tag)
+
+            def reason_batch(self, prefixes, focus_ids_list, steps, **kwargs):
+                seen_agent_prefixes.append([[b.tag for b in p] for p in prefixes])
+                return [
+                    SimpleNamespace(
+                        block=SimpleNamespace(length=steps, tag=f"decoy_par_{i}"),
+                        mean=np.eye(max(4, len(prefixes)), dtype=np.float32)[i % max(4, len(prefixes))],
+                        steps_used=steps,
+                    )
+                    for i in range(len(prefixes))
+                ]
+
+            def reason_relay_batch(self, prefixes, stage_focus_ids_list, stage_steps, **kwargs):
+                seen_agent_prefixes.append([[b.tag for b in p] for p in prefixes])
+                return [
+                    SimpleNamespace(
+                        block=SimpleNamespace(length=sum(stage_steps), tag=f"decoy_rel_{i}"),
+                        mean=np.ones(4, dtype=np.float32),
+                        steps_used=sum(stage_steps),
+                    )
+                    for i in range(len(prefixes))
+                ]
+
+            def decode_batch(self, blocks_list, ids_list, max_tokens, temperatures, **kwargs):
+                seen_writer_blocks.append([[b.tag for b in blks] for blks in blocks_list])
+                self._round = getattr(self, "_round", 0) + 1
+                return [
+                    (f"Draft R{self._round} G{i} answer body.", 40, 10, False)
+                    for i in range(len(blocks_list))
+                ]
+
+            def compare_pairs_batch(self, brief, pairs, steps, instruction, suffix, **kwargs):
+                return [1.0 for _ in pairs]
+
+        solver = Solver(backend_instance=_AuditBackend())
+        res = solver.solve(
+            "Should we build or buy a botanical conservatory pump?",
+            Options(
+                mode="mismatched-latent",
+                rounds=2,
+                swarms=4,
+                agents=2,
+                keep=1,
+                steps=6,
+                review_steps=0,
+                latent_topology="hybrid-relay",
+            ),
+        )
+        self.assertGreaterEqual(len(res.candidates), 4)
+        # Every latent agent (both parallel and relay, in both rounds) ONLY ever saw ["decoy_brief"] — never real_brief or real_parent!
+        for batch_prefs in seen_agent_prefixes:
+            for pref in batch_prefs:
+                self.assertEqual(pref, ["decoy_brief"])
+        # Meanwhile, every writer STILL started with real_brief (never decoy_brief!) followed by decoy latent blocks.
+        for round_blocks in seen_writer_blocks:
+            for blks in round_blocks:
+                self.assertEqual(blks[0], "real_brief")
+                self.assertNotIn("decoy_brief", blks)
+                self.assertTrue(any(tag.startswith("decoy_") for tag in blks[1:]))
+        # Decoy brief block was released cleanly at end of solve().
+        self.assertIn("decoy_brief", released)
+
 
 if __name__ == "__main__":
     unittest.main()

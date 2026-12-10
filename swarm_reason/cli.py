@@ -74,7 +74,41 @@ def main(argv=None):
                         help="disable routing prior-round review takeaways into revision rounds")
     parser.add_argument("--review-synthesis", dest="review_synthesis", action=argparse.BooleanOptionalAction, default=None,
                         help="synthesize local logit review takeaways between rounds (auto in multi-round local writing)")
-    parser.add_argument("--mode", choices=["latent", "no-latent", "direct", "best-of"], default=defaults.mode)
+    parser.add_argument(
+        "--mode",
+        choices=["latent", "mismatched-latent", "no-latent", "direct", "best-of"],
+        default=defaults.mode,
+    )
+    parser.add_argument(
+        "--latent-framing",
+        choices=["auto", "think", "user"],
+        default=defaults.latent_framing,
+        help="latent rollout chat-turn framing: auto (assistant/[THINK] on Torch/Spark, user otherwise), think, or user",
+    )
+    parser.add_argument(
+        "--latent-topology",
+        choices=["parallel", "hybrid-relay", "relay"],
+        default=defaults.latent_topology,
+        help="intra-swarm latent topology: parallel, hybrid-relay (Plan->Critique->Refine on derive/challenge), or relay",
+    )
+    parser.add_argument(
+        "--latent-only-kv",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.latent_only_kv,
+        help="slice agent KV blocks to continuous latent steps only (default: auto-enabled on Torch/Spark)",
+    )
+    parser.add_argument(
+        "--latent-early-stop",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.latent_early_stop,
+        help="halt latent steps early on cosine-drift plateau or low simplex entropy (default: auto-enabled on Torch/Spark)",
+    )
+    parser.add_argument(
+        "--latent-dedup-cosine",
+        type=float,
+        default=defaults.latent_dedup_cosine,
+        help="drop consecutive latent KV steps with cosine similarity >= threshold (0 disables; default: 0.985 on Torch/Spark)",
+    )
     args = parser.parse_args(argv)
     if args.searxng_url is not None:
         os.environ["CONCLAVE_SEARXNG_URL"] = args.searxng_url
@@ -127,7 +161,7 @@ def main(argv=None):
                 assignment is not None
                 and multi_round_possible
                 and args.reviewer == "local"
-                and args.mode in ("latent", "no-latent")
+                and args.mode in ("latent", "mismatched-latent", "no-latent")
             )
         opts = Options(
             **{key: getattr(args, key) for key in asdict(defaults) if hasattr(args, key)}

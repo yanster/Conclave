@@ -62,7 +62,11 @@ def main():
     parser.add_argument("--cache-dir", default=".swarm-cache")
     parser.add_argument("--micro-batch", type=int, default=4)
     parser.add_argument("--case", choices=CASES, action="append")
-    parser.add_argument("--mode", choices=["direct", "latent", "no-latent", "best-of"], action="append")
+    parser.add_argument(
+        "--mode",
+        choices=["direct", "latent", "mismatched-latent", "no-latent", "best-of"],
+        action="append",
+    )
     parser.add_argument("--agents", type=int, default=4)
     parser.add_argument("--keep", type=int, default=3)
     parser.add_argument("--steps", type=int, default=8)
@@ -70,11 +74,35 @@ def main():
     parser.add_argument("--swarms", type=int, default=4)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--latent-framing", choices=["auto", "think", "user"], default="auto")
+    parser.add_argument("--latent-topology", choices=["parallel", "hybrid-relay", "relay"], default="parallel")
+    parser.add_argument("--latent-only-kv", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--latent-early-stop", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--latent-dedup-cosine", type=float, default=None)
     args = parser.parse_args()
     solver = Solver(args.model, args.cache_dir, backend=args.backend, micro_batch_size=args.micro_batch)
-    for mode in args.mode or ["direct", "latent", "best-of"]:
-        opts = Options(**{k: getattr(args, k) for k in
-                       ("agents", "keep", "steps", "rounds", "swarms", "max_tokens", "seed")}, mode=mode)
+    mode_means = {}
+    for mode in args.mode or ["direct", "latent", "mismatched-latent", "best-of"]:
+        opts = Options(
+            **{
+                k: getattr(args, k)
+                for k in (
+                    "agents",
+                    "keep",
+                    "steps",
+                    "rounds",
+                    "swarms",
+                    "max_tokens",
+                    "seed",
+                    "latent_framing",
+                    "latent_topology",
+                    "latent_only_kv",
+                    "latent_early_stop",
+                    "latent_dedup_cosine",
+                )
+            },
+            mode=mode,
+        )
         scores = []
         for name in args.case or CASES:
             question, expected = CASES[name]
@@ -84,7 +112,15 @@ def main():
             scores.append(correct)
             print(json.dumps({"case": name, "correct": correct, "expected": expected,
                               **asdict(result)}), flush=True)
-        print(f"{mode} exact answers: {sum(scores)}/{len(scores)} ({statistics.mean(scores):.0%})", file=sys.stderr)
+        mean_acc = statistics.mean(scores)
+        mode_means[mode] = mean_acc
+        print(f"{mode} exact answers: {sum(scores)}/{len(scores)} ({mean_acc:.0%})", file=sys.stderr)
+    if "latent" in mode_means and "mismatched-latent" in mode_means:
+        delta = mode_means["latent"] - mode_means["mismatched-latent"]
+        print(
+            f"Causal pairing delta (latent - mismatched-latent): {delta:+.1%}",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":

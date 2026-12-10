@@ -65,6 +65,22 @@ PRESETS = {
         "review_steps": 0,
         "review_top_k": 4,
     },
+    "spark": {
+        "rounds": 2,
+        "round_policy": "adaptive",
+        "min_rounds": None,
+        "max_rounds": 3,
+        "swarms": 4,
+        "agents": 6,
+        "keep": 4,
+        "steps": 24,
+        "review_steps": 0,
+        "review_top_k": 3,
+        "latent_framing": "think",
+        "latent_topology": "hybrid-relay",
+        "latent_only_kv": True,
+        "latent_early_stop": True,
+    },
 }
 
 
@@ -87,8 +103,19 @@ def read_run_options(data, brief):
         raise ValueError(f"Unknown preset '{preset_name}'.")
     params = dict(PRESETS[preset_name])
     mode = data.get("mode", "latent")
-    if mode not in ("latent", "no-latent", "direct", "best-of"):
-        raise ValueError("Mode must be latent, no-latent, direct, or best-of.")
+    if mode not in ("latent", "mismatched-latent", "no-latent", "direct", "best-of"):
+        raise ValueError("Mode must be latent, mismatched-latent, no-latent, direct, or best-of.")
+    if "latent_framing" in data and data["latent_framing"] is not None:
+        if data["latent_framing"] not in ("auto", "think", "user"):
+            raise ValueError("latent_framing must be auto, think, or user.")
+        params["latent_framing"] = data["latent_framing"]
+    if "latent_topology" in data and data["latent_topology"] is not None:
+        if data["latent_topology"] not in ("parallel", "hybrid-relay", "relay"):
+            raise ValueError("latent_topology must be parallel, hybrid-relay, or relay.")
+        params["latent_topology"] = data["latent_topology"]
+    for bool_key in ("latent_only_kv", "latent_early_stop"):
+        if bool_key in data and data[bool_key] is not None:
+            params[bool_key] = bool(data[bool_key])
     default_reviewer = "judge" if resolve_local_judge_url() else "local"
     reviewer = data.get("reviewer") or default_reviewer
     if reviewer not in ("judge", "local", "gemini"):
@@ -152,7 +179,7 @@ def read_run_options(data, brief):
         (params["round_policy"] == "adaptive" and (params["max_rounds"] is None or params["max_rounds"] > 1))
         or params["rounds"] > 1
     )
-    default_synthesis = multi_round_possible and reviewer == "local" and mode in ("latent", "no-latent")
+    default_synthesis = multi_round_possible and reviewer == "local" and mode in ("latent", "mismatched-latent", "no-latent")
     params["review_synthesis"] = bool(data.get("review_synthesis", default_synthesis))
     params["max_tokens"] = brief.generation_budget
     return params

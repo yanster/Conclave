@@ -312,6 +312,116 @@ class TorchMistral4QualificationTests(unittest.TestCase):
                 l_got = loaded(input_ids=long_inp).logits
             self.assertLess(torch.max(torch.abs(l_ref - l_got)).item(), 1e-4)
 
+            # Checkpoint 5: Spark latent engine — assistant/[THINK] framing, simplex entropy,
+            # latent-only KV slicing, RoPE-consistent dedup, sequential relay batching, early halting,
+            # and mismatched-latent causal control.
+            think_ids = backend.latent_think_prefix_ids()
+            self.assertTrue(len(think_ids) >= 1)
+            h_sample = torch.randn(2, 1, 64, dtype=torch.float32)
+            emb_s, ent_s = backend.aligner.project_with_entropy(h_sample)
+            self.assertEqual(emb_s.shape, (2, 1, 64))
+            self.assertEqual(ent_s.shape, (2,))
+            self.assertTrue(bool(((ent_s >= 0.0) & (ent_s <= 1.0001)).all().item()))
+
+            # Latent-only + think framing: batched matches sequential and returns only latent steps (no focus/open tokens).
+            backend.micro_batch_size = 2
+            lo_batched = backend.reason_batch(prefixes, focuses, steps=3, latent_framing="think", latent_only=True)
+            backend.micro_batch_size = 1
+            lo_seq = backend.reason_batch(prefixes, focuses, steps=3, latent_framing="think", latent_only=True)
+            for b_tr, s_tr in zip(lo_batched, lo_seq):
+                self.assertEqual(b_tr.block.length, 3)
+                self.assertEqual(s_tr.block.length, 3)
+                self.assertEqual(b_tr.steps_used, 3)
+                self.assertLess(float(max(abs(b_tr.mean - s_tr.mean))), 1e-4)
+
+            # Full block + think framing excludes open_ids cleanly and maintains batched/sequential parity.
+            backend.micro_batch_size = 2
+            full_think_b = backend.reason_batch(prefixes, focuses, steps=3, latent_framing="think", latent_only=False)
+            backend.micro_batch_size = 1
+            full_think_s = backend.reason_batch(prefixes, focuses, steps=3, latent_framing="think", latent_only=False)
+            for f_ids, b_tr, s_tr in zip(focuses, full_think_b, full_think_s):
+                self.assertEqual(b_tr.block.length, len(f_ids) + 3)
+                self.assertEqual(s_tr.block.length, len(f_ids) + 3)
+                self.assertLess(float(max(abs(b_tr.mean - s_tr.mean))), 1e-4)
+
+            # Sequential 3-stage relay: batched (B=2) matches sequential (B=1) and decodes cleanly.
+            relay_prefs = [[brief], [brief, tail]]
+            relay_stages = [
+                [[30, 31], [32, 33, 34], [35, 36]],
+                [[37, 38, 39], [40, 41], [42, 43, 44]],
+            ]
+            backend.micro_batch_size = 2
+            rel_b = backend.reason_relay_batch(
+                relay_prefs, relay_stages, [2, 2, 2], latent_framing="think", latent_only=True
+            )
+            backend.micro_batch_size = 1
+            rel_s = backend.reason_relay_batch(
+                relay_prefs, relay_stages, [2, 2, 2], latent_framing="think", latent_only=True
+            )
+            for b_tr, s_tr in zip(rel_b, rel_s):
+                self.assertEqual(b_tr.block.length, 6)
+                self.assertEqual(b_tr.steps_used, 6)
+                self.assertLess(float(max(abs(b_tr.mean - s_tr.mean))), 1e-4)
+            rel_dec = backend.decode([brief, rel_b[0].block], [40, 41], max_tokens=4, temperature=0.0)
+            self.assertGreaterEqual(rel_dec[2], 0)
+
+            # Early halting stops before full step cap when drift/entropy threshold triggers.
+            backend.micro_batch_size = 2
+            halted = backend.reason_batch(
+                prefixes[:2],
+                focuses[:2],
+                steps=8,
+                latent_framing="think",
+                latent_only=True,
+                early_stop=True,
+                min_steps=2,
+                drift_threshold=2.0,
+            )
+            for tr in halted:
+                self.assertLess(tr.steps_used, 8)
+                self.assertEqual(tr.block.length, tr.steps_used)
+
+            # Health check under think framing reports simplex entropy metrics.
+            health_think = backend.check_latent_health([1, 2, 3, 4], steps=4, latent_framing="think")
+            self.assertTrue(health_think["all_finite"])
+            self.assertEqual(health_think["latent_framing"], "think")
+            self.assertIsNotNone(health_think["mean_simplex_entropy"])
+            self.assertIsNotNone(health_think["min_simplex_entropy"])
+
+            # End-to-end Solver on TorchBackend with hybrid-relay AND mismatched-latent causal control.
+            res_relay = solver.solve(
+                brief_obj,
+                Options(
+                    rounds=2,
+                    swarms=2,
+                    agents=2,
+                    keep=1,
+                    steps=6,
+                    review_steps=0,
+                    max_tokens=8,
+                    latent_topology="hybrid-relay",
+                ),
+            )
+            self.assertGreaterEqual(len(res_relay.candidates), 1)
+            self.assertEqual(res_relay.configuration["latent_config"]["topology"], "hybrid-relay")
+            self.assertEqual(res_relay.configuration["latent_config"]["framing"], "think")
+
+            res_mm = solver.solve(
+                brief_obj,
+                Options(
+                    mode="mismatched-latent",
+                    rounds=1,
+                    swarms=2,
+                    agents=2,
+                    keep=1,
+                    steps=4,
+                    review_steps=0,
+                    max_tokens=8,
+                    latent_topology="hybrid-relay",
+                ),
+            )
+            self.assertGreaterEqual(len(res_mm.candidates), 1)
+
     def test_triton_w4a16_kernels_when_cuda_available(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA required for Triton W4A16 kernel test")

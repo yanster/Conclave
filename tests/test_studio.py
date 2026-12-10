@@ -69,10 +69,20 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(opts["swarms"], 2)
         self.assertTrue(opts["research"])
 
+        spark_opts = read_run_options({"preset": "spark", "mode": "mismatched-latent"}, brief)
+        self.assertEqual(spark_opts["steps"], 24)
+        self.assertEqual(spark_opts["latent_framing"], "think")
+        self.assertEqual(spark_opts["latent_topology"], "hybrid-relay")
+        self.assertTrue(spark_opts["latent_only_kv"])
+        self.assertTrue(spark_opts["latent_early_stop"])
+        self.assertEqual(spark_opts["mode"], "mismatched-latent")
+
         with self.assertRaises(ValueError):
             read_brief({"format": "Essay", "topic": "x", "target_words": 0, "audience": "a", "style": "s"})
         with self.assertRaises(ValueError):
             read_run_options({"preset": "unknown"}, brief)
+        with self.assertRaises(ValueError):
+            read_run_options({"preset": "quick", "latent_topology": "bad"}, brief)
 
     def test_editorial_note_includes_all_parents_and_runner_up(self):
         brief = WritingBrief("Topic", 50, "Readers", "Direct")

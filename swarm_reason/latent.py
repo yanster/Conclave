@@ -132,6 +132,7 @@ def assemble(model, blocks, *, decoding=False):
 class Trace:
     block: Block
     mean: mx.array
+    steps_used: int = 0
 
 
 def prefill(backbone, cache, ids, chunk=512):
@@ -145,18 +146,52 @@ def prefill(backbone, cache, ids, chunk=512):
     return hidden
 
 
-def reason(backbone, alignment, cache, focus_ids, steps):
+def reason(
+    backbone,
+    alignment,
+    cache,
+    focus_ids,
+    steps,
+    *,
+    open_ids=(),
+    latent_only=False,
+    early_stop=False,
+    min_steps=4,
+    drift_threshold=0.015,
+):
     """Uses only the transformer backbone. No tokenizer, LM head or sampler here."""
     if steps < 1:
         raise ValueError("Latent reasoning requires at least one step")
     start = cache[0].offset
-    hidden = prefill(backbone, cache, focus_ids)
+    prompt_ids = list(focus_ids) + list(open_ids)
+    hidden = prefill(backbone, cache, prompt_ids)
+    lat_start = cache[0].offset
     total = mx.zeros(hidden.shape, mx.float32)
-    for _ in range(steps):
+    prev_unit = None
+    stable_streak = 0
+    steps_used = 0
+    stage_min = min(max(1, int(min_steps)), steps)
+    for s in range(steps):
         hidden = backbone(None, cache=cache, input_embeddings=alignment(hidden))
-        total = total + hidden.astype(mx.float32)
+        h_f32 = hidden.astype(mx.float32)
+        total = total + h_f32
         mx.eval(hidden, total)
-    return Trace(Block.from_cache(cache, start), (total / steps).reshape(-1))
+        steps_used += 1
+        if early_stop and (s + 1) >= stage_min:
+            vec = np.asarray(h_f32).reshape(-1)
+            unit = vec / max(float(np.linalg.norm(vec)), 1e-12)
+            if prev_unit is not None and (1.0 - float(np.dot(unit, prev_unit))) < drift_threshold:
+                stable_streak += 1
+            else:
+                stable_streak = 0
+            prev_unit = unit
+            if stable_streak >= 2:
+                break
+        elif early_stop:
+            vec = np.asarray(h_f32).reshape(-1)
+            prev_unit = vec / max(float(np.linalg.norm(vec)), 1e-12)
+    block_start = lat_start if latent_only else start
+    return Trace(Block.from_cache(cache, block_start), (total / max(1, steps_used)).reshape(-1), steps_used=steps_used)
 
 
 def diverse(traces, keep):

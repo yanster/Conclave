@@ -57,6 +57,40 @@ SWARMS = (
     ("synthesize", "Bring the strongest compatible ideas together in one coherent piece."),
     ("explore", "Write an independent draft from a different starting point."),
 )
+RELAY_STAGES = (
+    (
+        "plan",
+        "Outline the piece: identify the core thesis, what matters most to the intended reader, "
+        "the opening angle, and the narrative arc.",
+    ),
+    (
+        "critique",
+        "Critique the plan above from the skeptical reader's perspective: spot weak reasoning, "
+        "unsupported claims, missing tradeoffs, pacing issues, or generic phrasing.",
+    ),
+    (
+        "refine",
+        "Refine the blueprint: resolve every critique, sharpen concrete details and voice, "
+        "align with the target length, and make the ending land.",
+    ),
+)
+CHALLENGE_RELAY_STAGES = (
+    (
+        "audit",
+        "Audit the prior draft critically: pinpoint its weakest reasoning, unsupported assumptions, "
+        "missing objections, or mismatches with the brief.",
+    ),
+    (
+        "counter",
+        "Develop a stronger counter-structure or alternative argument that repairs those flaws "
+        "without copying the prior draft.",
+    ),
+    (
+        "repair",
+        "Lock in the repair blueprint: keep only what genuinely works while committing to fresh "
+        "structure, sharper evidence, and cleaner voice.",
+    ),
+)
 REVISION_OBJECTIVES = {
     "derive": (
         "\n\nRevision goal: substantially revise and elevate the prior draft—restructure weak passages, "

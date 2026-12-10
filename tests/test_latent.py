@@ -136,6 +136,29 @@ class LatentTests(unittest.TestCase):
                          role_offset=0, independent_check=True)
         self.assertEqual(starts, [brief.length, brief.length + parent.length])
 
+    def test_latent_only_slicing_and_drift_early_stopping(self):
+        alignment = Alignment.fit(self.model, chunk=19)
+        cache = assemble(self.model, [])
+        tr = reason(self.model.model, alignment, cache, [1, 4, 6], 6, open_ids=[7, 8], latent_only=True)
+        self.assertEqual(tr.block.length, 6)
+        self.assertEqual(tr.block.origin, 5)
+        self.assertEqual(tr.steps_used, 6)
+
+        cache2 = assemble(self.model, [])
+        tr_early = reason(
+            self.model.model,
+            alignment,
+            cache2,
+            [1, 4, 6],
+            8,
+            latent_only=True,
+            early_stop=True,
+            min_steps=2,
+            drift_threshold=2.0,  # Guaranteed halt after 2 consecutive checks past min_steps
+        )
+        self.assertLess(tr_early.steps_used, 8)
+        self.assertEqual(tr_early.block.length, tr_early.steps_used)
+
 
 if __name__ == "__main__":
     unittest.main()

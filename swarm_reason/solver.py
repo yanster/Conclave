@@ -1,6 +1,7 @@
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from functools import partial
+import inspect
 from itertools import combinations
 from math import tanh
 from pathlib import Path
@@ -70,6 +71,30 @@ SWARMS = (
     ("synthesize", "Reconcile competing approaches and verify the conclusion independently."),
     ("explore", "Start afresh and test an alternative that could change the answer."),
 )
+RELAY_STAGES = (
+    ("plan", "Formalize the objective, constraints, quantities, and dependencies into a clear derivation plan."),
+    ("critique", "Critique the plan above: inspect hidden assumptions, edge cases, units, base rates, and failure modes."),
+    ("refine", "Resolve every critique above and lock in the cleanest verifiable solution."),
+)
+MISMATCHED_DECOY_BRIEFS = (
+    "Describe the seasonal maintenance schedule for a municipal botanical conservatory, including greenhouse glazing, humidity louvers, and cistern pumps.",
+    "Outline a beginner-friendly guide to tuning and restringing an acoustic mandolin, covering bridge intonation, tailpiece tension, and fret care.",
+)
+
+
+def split_relay_steps(total_steps: int, num_stages: int = 3) -> list[int]:
+    """Split a latent step budget across up to `num_stages` sequential relay stages."""
+    total = max(1, int(total_steps))
+    stages = min(max(1, int(num_stages)), total)
+    base, rem = divmod(total, stages)
+    return [base + (1 if i < rem else 0) for i in range(stages)]
+
+
+def _select_decoy_brief(problem_text: str) -> str:
+    lowered = (problem_text or "").lower()
+    if "conservatory" in lowered or "botanical" in lowered:
+        return MISMATCHED_DECOY_BRIEFS[1]
+    return MISMATCHED_DECOY_BRIEFS[0]
 SWARM_TEMPERATURES = {
     "derive": 0.35,
     "derive_revision": 0.55,
@@ -164,6 +189,14 @@ class Options:
     temperature: float = 0.6
     seed: int = 7
     mode: str = "latent"
+    latent_framing: str = "auto"
+    latent_topology: str = "parallel"
+    latent_only_kv: bool | None = None
+    latent_early_stop: bool | None = None
+    latent_min_steps: int = 4
+    latent_drift_threshold: float = 0.015
+    latent_entropy_threshold: float = 0.15
+    latent_dedup_cosine: float | None = None
     research: bool = False
     upfront_research: bool = True
     research_llm: str = "local"
@@ -180,15 +213,27 @@ class Options:
     time_budget_s: float | None = None
 
     def __post_init__(self):
-        if self.mode not in ("latent", "no-latent", "direct", "best-of"):
+        if self.mode not in ("latent", "mismatched-latent", "no-latent", "direct", "best-of"):
             raise ValueError("unknown search mode")
+        if self.latent_framing not in ("auto", "think", "user"):
+            raise ValueError("latent_framing must be auto, think, or user")
+        if self.latent_topology not in ("parallel", "hybrid-relay", "relay"):
+            raise ValueError("latent_topology must be parallel, hybrid-relay, or relay")
+        if self.latent_min_steps < 1:
+            raise ValueError("latent_min_steps must be positive")
+        if not 0.0 <= self.latent_drift_threshold <= 2.0:
+            raise ValueError("latent_drift_threshold must be between 0 and 2")
+        if not 0.0 <= self.latent_entropy_threshold <= 1.0:
+            raise ValueError("latent_entropy_threshold must be between 0 and 1")
+        if self.latent_dedup_cosine is not None and not 0.0 <= self.latent_dedup_cosine <= 1.0:
+            raise ValueError("latent_dedup_cosine must be between 0 and 1")
         if self.reviewer not in ("local", "judge", "gemini"):
             raise ValueError("reviewer must be local, judge, or gemini")
         if self.research_llm not in ("local", "gemini", "judge"):
             raise ValueError("research_llm must be local, gemini, or judge")
         if self.round_policy not in ("fixed", "adaptive"):
             raise ValueError("round_policy must be fixed or adaptive")
-        if self.mode == "latent":
+        if self.mode in ("latent", "mismatched-latent"):
             if not 1 <= self.keep <= self.agents <= len(FOCUSES):
                 raise ValueError(f"Require 1 <= keep <= agents <= {len(FOCUSES)}")
             if self.steps < 1:
@@ -465,6 +510,100 @@ class Solver:
                     backend.release_block(tr.block)
         blocks = [brief, *parent_blocks, *(traces[i].block for i in kept)]
         return blocks, [roles[i] for i in kept]
+
+    def _is_torch_backend(self) -> bool:
+        return getattr(self, "backend_name", "") in ("CUDA", "Torch-CPU")
+
+    def _resolve_latent_settings(self, opts: Options) -> dict:
+        is_torch = self._is_torch_backend()
+        if opts.latent_framing == "auto":
+            framing = "think" if is_torch else "user"
+        else:
+            framing = opts.latent_framing
+        latent_only = bool(opts.latent_only_kv) if opts.latent_only_kv is not None else is_torch
+        early_stop = (
+            bool(opts.latent_early_stop)
+            if opts.latent_early_stop is not None
+            else (is_torch and opts.steps >= opts.latent_min_steps)
+        )
+        if opts.latent_dedup_cosine is not None:
+            dedup_cosine = None if opts.latent_dedup_cosine <= 0.0 else float(opts.latent_dedup_cosine)
+        else:
+            dedup_cosine = 0.985 if (is_torch and latent_only) else None
+        return {
+            "framing": framing,
+            "topology": opts.latent_topology,
+            "latent_only": latent_only,
+            "early_stop": early_stop,
+            "min_steps": int(opts.latent_min_steps),
+            "drift_threshold": float(opts.latent_drift_threshold),
+            "entropy_threshold": float(opts.latent_entropy_threshold),
+            "dedup_cosine": dedup_cosine,
+        }
+
+    @staticmethod
+    def _is_relay_strategy(strategy_name: str, topology: str) -> bool:
+        if topology == "relay":
+            return True
+        if topology == "hybrid-relay":
+            return strategy_name in ("derive", "challenge")
+        return False
+
+    @staticmethod
+    def _relay_stages_for(strategy_name: str, has_parents: bool, assignment, num_stages: int):
+        if assignment is not None:
+            pool = writing.CHALLENGE_RELAY_STAGES if (strategy_name == "challenge" and has_parents) else writing.RELAY_STAGES
+        else:
+            pool = RELAY_STAGES
+        return pool[:num_stages]
+
+    @staticmethod
+    def _filter_supported_kwargs(fn, kwargs: dict) -> dict:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return kwargs
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+    def _call_reason_batch(self, backend, prefixes, focus_ids_list, steps, latent_cfg, *, stop_event=None):
+        kwargs = {
+            "latent_framing": latent_cfg["framing"],
+            "latent_only": latent_cfg["latent_only"],
+            "early_stop": latent_cfg["early_stop"],
+            "min_steps": latent_cfg["min_steps"],
+            "drift_threshold": latent_cfg["drift_threshold"],
+            "entropy_threshold": latent_cfg["entropy_threshold"],
+            "dedup_cosine": latent_cfg["dedup_cosine"],
+            "stop_event": stop_event,
+        }
+        return backend.reason_batch(
+            prefixes,
+            focus_ids_list,
+            steps,
+            **self._filter_supported_kwargs(backend.reason_batch, kwargs),
+        )
+
+    def _call_reason_relay_batch(
+        self, backend, prefixes, stage_focus_ids_list, stage_steps, latent_cfg, *, stop_event=None
+    ):
+        kwargs = {
+            "latent_framing": latent_cfg["framing"],
+            "latent_only": latent_cfg["latent_only"],
+            "early_stop": latent_cfg["early_stop"],
+            "min_steps": latent_cfg["min_steps"],
+            "drift_threshold": latent_cfg["drift_threshold"],
+            "entropy_threshold": latent_cfg["entropy_threshold"],
+            "dedup_cosine": latent_cfg["dedup_cosine"],
+            "stop_event": stop_event,
+        }
+        return backend.reason_relay_batch(
+            prefixes,
+            stage_focus_ids_list,
+            stage_steps,
+            **self._filter_supported_kwargs(backend.reason_relay_batch, kwargs),
+        )
 
     def _seed_and_reset_memory(self, seed):
         backend = getattr(self, "backend", None)
@@ -778,7 +917,7 @@ class Solver:
         timings["prefill_s"] += perf_counter() - t0
 
         table, evidence, transcription_tokens = None, None, 0
-        if method and opts.mode == "latent":
+        if method and opts.mode in ("latent", "mismatched-latent"):
             transcription = replace(opts, temperature=0, max_tokens=min(opts.max_tokens, 512))
             t0 = perf_counter()
             table, _, transcription_tokens, limited = self.answer(
@@ -825,14 +964,28 @@ class Solver:
             seen.add(" ".join(evidence.split()))
 
         agent_steps = review_steps = decoded = 0
+        latent_cfg = self._resolve_latent_settings(opts)
+        uses_latent = opts.mode in ("latent", "mismatched-latent")
+        decoy_brief = None
+        if opts.mode == "mismatched-latent":
+            t_decoy = perf_counter()
+            decoy_text = prefix + _select_decoy_brief(problem)
+            decoy_brief = self.append([], self.encode(decoy_text))
+            timings["prefill_s"] += perf_counter() - t_decoy
+
         round_budget = resolve_round_budget(opts, assignment, has_decision_evidence=bool(evidence))
         is_adaptive = opts.round_policy == "adaptive" and opts.mode != "direct"
         rounds = round_budget.max_rounds if is_adaptive else (1 if opts.mode == "direct" else opts.rounds)
         effective_top_k = opts.review_top_k if opts.review_top_k is not None else (3 if is_adaptive else None)
         count = 1 if opts.mode == "direct" else opts.swarms
         r_steps = opts.steps if opts.review_steps is None else opts.review_steps
-        uses_parents = opts.mode in ("latent", "no-latent")
-        can_batch_round = backend is not None and count > 1 and opts.mode in ("latent", "no-latent", "best-of")
+        uses_parents = opts.mode in ("latent", "mismatched-latent", "no-latent")
+        can_batch_round = backend is not None and count > 1 and opts.mode in (
+            "latent",
+            "mismatched-latent",
+            "no-latent",
+            "best-of",
+        )
         round_controller = RoundController(round_budget)
         followup_research_runs = 0
 
@@ -852,12 +1005,29 @@ class Solver:
                 emit("review_reads", start=start, count=count, stage="read", margins=margins)
 
         def plan(group, name, objective, parents):
-            roles = [(2 * group + round_index + idx) % len(focuses) for idx in range(opts.agents)] if opts.mode == "latent" else []
+            is_relay = uses_latent and backend is not None and hasattr(backend, "reason_relay_batch") and self._is_relay_strategy(
+                name, latent_cfg["topology"]
+            )
+            if is_relay:
+                stage_steps = split_relay_steps(opts.steps, num_stages=3)
+                stages = self._relay_stages_for(name, bool(parents), assignment, len(stage_steps))
+                roles = list(range(len(stages)))
+                if on_activity:
+                    emit(
+                        "plan",
+                        group=group,
+                        name=name if uses_parents else opts.mode,
+                        objective=objective if uses_parents else "",
+                        parents=[p.id for p in parents],
+                        topology="relay",
+                        agents=[{"id": i, "stage": st_name, "focus": st_text} for i, (st_name, st_text) in enumerate(stages)],
+                    )
+                return roles
+            roles = [(2 * group + round_index + idx) % len(focuses) for idx in range(opts.agents)] if uses_latent else []
             if on_activity:
-                latent = opts.mode == "latent"
                 emit("plan", group=group, name=name if uses_parents else opts.mode,
                      objective=objective if uses_parents else "", parents=[p.id for p in parents],
-                     agents=[{"id": role, "focus": focuses[role]} for role in roles] if latent else [])
+                     agents=[{"id": role, "focus": focuses[role]} for role in roles] if uses_latent else [])
             return roles
 
         def preview(group, text, finished):
@@ -1063,7 +1233,7 @@ class Solver:
             research_request_note = writing.RESEARCH_QUESTIONS_NOTE if _can_run_next_followup() else ""
 
             def strategy_note_for(name, objective, parents):
-                if not parents or opts.mode != "latent":
+                if not parents or not uses_latent:
                     return ""
                 if assignment:
                     base = writing.REVISION_OBJECTIVES.get(name, "")
@@ -1075,10 +1245,16 @@ class Solver:
                 return "\n\nRevision goal: " + objective
 
             if can_batch_round:
-                # Parallelize all swarms in the round: batch all latent agents, then decode all drafts together.
+                # Parallelize all swarms in the round: batch parallel agents and sequential relays, then decode all drafts together.
                 group_plans = []
-                all_prefixes = []
-                all_focus_ids = []
+                par_prefixes = []
+                par_focus_ids = []
+                par_group_spans = {}
+                rel_prefixes = []
+                rel_stage_focus_ids = []
+                rel_group_idx = {}
+                stage_steps = split_relay_steps(opts.steps, num_stages=3)
+                can_relay = hasattr(backend, "reason_relay_batch")
                 written_pool = [c for c in (parent_ranking or ranking) if c.strategy != "calculated"]
 
                 for group, (name, objective) in enumerate(active_strategies):
@@ -1090,37 +1266,72 @@ class Solver:
                             self._ensure_parent_block(brief, p, parent_cache, assignment, timings) for p in parents
                         ]
                     roles = plan(group, name, objective, parents)
+                    is_relay = uses_latent and can_relay and self._is_relay_strategy(name, latent_cfg["topology"])
                     independent = name == "challenge"
-                    if opts.mode == "latent":
-                        for idx, role in enumerate(roles):
-                            pref = [brief]
-                            if parent_blocks and not (independent and idx == 0):
-                                p_idx = idx - int(independent)
-                                pref.append(parent_blocks[p_idx % len(parent_blocks)])
-                            all_prefixes.append(pref)
-                            all_focus_ids.append(self.encode("\n\n" + objective + " " + focuses[role]))
-                    group_plans.append((name, objective, parents, parent_blocks, roles))
+                    if uses_latent:
+                        if is_relay:
+                            stages = self._relay_stages_for(name, bool(parents), assignment, len(stage_steps))
+                            if opts.mode == "mismatched-latent":
+                                rel_pref = [decoy_brief]
+                            else:
+                                rel_pref = [brief, *parent_blocks]
+                            rel_group_idx[group] = len(rel_prefixes)
+                            rel_prefixes.append(rel_pref)
+                            rel_stage_focus_ids.append(
+                                [
+                                    self.encode(
+                                        ("\n\n" + objective + " " + st_text) if st_i == 0 else ("\n\n" + st_text)
+                                    )
+                                    for st_i, (_, st_text) in enumerate(stages)
+                                ]
+                            )
+                        else:
+                            span_start = len(par_prefixes)
+                            for idx, role in enumerate(roles):
+                                if opts.mode == "mismatched-latent":
+                                    pref = [decoy_brief]
+                                else:
+                                    pref = [brief]
+                                    if parent_blocks and not (independent and idx == 0):
+                                        p_idx = idx - int(independent)
+                                        pref.append(parent_blocks[p_idx % len(parent_blocks)])
+                                par_prefixes.append(pref)
+                                par_focus_ids.append(self.encode("\n\n" + objective + " " + focuses[role]))
+                            par_group_spans[group] = (span_start, len(par_prefixes))
+                    group_plans.append((name, objective, parents, parent_blocks, roles, is_relay))
 
                 blocks_list = []
                 kept_list = []
-                if opts.mode == "latent":
+                if uses_latent:
                     if on_progress:
-                        on_progress(
-                            f"{round_label(round_index + 1)} · exploring {len(all_prefixes)} latent agents"
-                        )
+                        parts = []
+                        if par_prefixes:
+                            parts.append(f"{len(par_prefixes)} latent agents")
+                        if rel_prefixes:
+                            parts.append(f"{len(rel_prefixes)} sequential relays")
+                        on_progress(f"{round_label(round_index + 1)} · exploring {' + '.join(parts)}")
                     t0 = perf_counter()
-                    all_traces = backend.reason_batch(
-                        all_prefixes, all_focus_ids, opts.steps, stop_event=stop_event
+                    par_traces = (
+                        self._call_reason_batch(
+                            backend, par_prefixes, par_focus_ids, opts.steps, latent_cfg, stop_event=stop_event
+                        )
+                        if par_prefixes
+                        else []
+                    )
+                    rel_traces = (
+                        self._call_reason_relay_batch(
+                            backend, rel_prefixes, rel_stage_focus_ids, stage_steps, latent_cfg, stop_event=stop_event
+                        )
+                        if rel_prefixes
+                        else []
                     )
                     timings["latent_s"] += perf_counter() - t0
-                    agent_steps += len(all_prefixes) * opts.steps
-                    for g_idx, (name, _, parents, parent_blocks, roles) in enumerate(group_plans):
-                        g_traces = all_traces[g_idx * opts.agents : (g_idx + 1) * opts.agents]
-                        kept_idx = diverse_traces(g_traces, opts.keep)
-                        kept_set = set(kept_idx)
-                        for idx, tr in enumerate(g_traces):
-                            if idx not in kept_set:
-                                backend.release_block(tr.block)
+                    for tr in par_traces:
+                        agent_steps += getattr(tr, "steps_used", 0) or opts.steps
+                    for tr in rel_traces:
+                        agent_steps += getattr(tr, "steps_used", 0) or sum(stage_steps)
+
+                    for g_idx, (name, _, parents, parent_blocks, roles, is_relay) in enumerate(group_plans):
                         # Break multi-group verbatim copy-anchoring on Draft 0:
                         # - derive and challenge both read the full parent in latent reasoning, then decode
                         #   from [brief, *kept_traces] (+ outline/review notes) so neither copies verbatim;
@@ -1131,12 +1342,24 @@ class Solver:
                             writer_parents = [parent_blocks[1], parent_blocks[0]]
                         else:
                             writer_parents = list(parent_blocks)
-                        blocks_list.append([brief, *writer_parents, *(g_traces[i].block for i in kept_idx)])
-                        kept_list.append([roles[i] for i in kept_idx])
+                        if is_relay:
+                            r_trace = rel_traces[rel_group_idx[g_idx]]
+                            blocks_list.append([brief, *writer_parents, r_trace.block])
+                            kept_list.append(list(roles))
+                        else:
+                            s_lo, s_hi = par_group_spans[g_idx]
+                            g_traces = par_traces[s_lo:s_hi]
+                            kept_idx = diverse_traces(g_traces, opts.keep)
+                            kept_set = set(kept_idx)
+                            for idx, tr in enumerate(g_traces):
+                                if idx not in kept_set:
+                                    backend.release_block(tr.block)
+                            blocks_list.append([brief, *writer_parents, *(g_traces[i].block for i in kept_idx)])
+                            kept_list.append([roles[i] for i in kept_idx])
                 elif opts.mode == "no-latent":
                     blocks_list = [
                         [brief, *([parent_blocks[1], parent_blocks[0]] if (name == "synthesize" and len(parent_blocks) == 2) else parent_blocks)]
-                        for name, _, _, parent_blocks, _ in group_plans
+                        for name, _, _, parent_blocks, _, _ in group_plans
                     ]
                     kept_list = [[] for _ in group_plans]
                 else:
@@ -1149,11 +1372,11 @@ class Solver:
                     assignment.revision_directive([p.body_words for p in parents])
                     if (assignment and parents)
                     else ""
-                    for _, _, parents, _, _ in group_plans
+                    for _, _, parents, _, _, _ in group_plans
                 ]
                 strategy_notes = [
                     strategy_note_for(name, objective, parents)
-                    for name, objective, parents, _, _ in group_plans
+                    for name, objective, parents, _, _, _ in group_plans
                 ]
                 review_notes = [
                     format_strategy_review_note(
@@ -1165,7 +1388,7 @@ class Solver:
                     )
                     if (opts.review_feedback and parents and (round_digest is not None or unestablished_claims))
                     else ""
-                    for name, _, parents, _, _ in group_plans
+                    for name, _, parents, _, _, _ in group_plans
                 ]
                 def _parent_error_note(parents_list):
                     errs = [
@@ -1180,7 +1403,7 @@ class Solver:
                         + " ".join(dict.fromkeys(errs))
                     )
 
-                error_notes = [_parent_error_note(parents) for _, _, parents, _, _ in group_plans]
+                error_notes = [_parent_error_note(parents) for _, _, parents, _, _, _ in group_plans]
                 rev_notes = [
                     sn + ln + rn + en + research_request_note
                     for sn, ln, rn, en in zip(strategy_notes, length_notes, review_notes, error_notes)
@@ -1188,7 +1411,7 @@ class Solver:
                 if opts.mode == "no-latent":
                     writer_ids_list = [
                         self.encode("\n\n" + objective + writer_inst + rev_note + suffix)
-                        for (_, objective, _, _, _), rev_note in zip(group_plans, rev_notes)
+                        for (_, objective, _, _, _, _), rev_note in zip(group_plans, rev_notes)
                     ]
                 else:
                     writer_ids_list = [self.encode(writer_inst + rev_note + suffix) for rev_note in rev_notes]
@@ -1209,12 +1432,12 @@ class Solver:
 
                 batch_temps = [
                     swarm_temperature(_temp_key(name, parents), opts)
-                    for name, _, parents, _, _ in group_plans
+                    for name, _, parents, _, _, _ in group_plans
                 ]
                 batch_pools = []
-                for name, _, parents, _, _ in group_plans:
+                for name, _, parents, _, _, _ in group_plans:
                     pools = []
-                    pool_parents = [] if (opts.mode == "latent" and name in ("derive", "challenge")) else (
+                    pool_parents = [] if (uses_latent and name in ("derive", "challenge")) else (
                         [parents[1], parents[0]] if (name == "synthesize" and len(parents) == 2) else parents
                     )
                     for p in pool_parents:
@@ -1235,14 +1458,18 @@ class Solver:
                 timings["decode_s"] += perf_counter() - t0
 
                 keep_blocks = {id(brief), *(id(b) for b in parent_cache.values())}
+                if decoy_brief is not None:
+                    keep_blocks.add(id(decoy_brief))
                 for blks in blocks_list:
                     for blk in blks:
                         if id(blk) not in keep_blocks:
                             backend.release_block(blk)
 
-                for group, ((name, _, parents, _, _), kept, output) in enumerate(zip(group_plans, kept_list, batch_out)):
+                for group, ((name, _, parents, _, _, _), kept, output) in enumerate(zip(group_plans, kept_list, batch_out)):
                     record_candidate(group, name, kept, parents, output)
             else:
+                stage_steps = split_relay_steps(opts.steps, num_stages=3)
+                can_relay = backend is not None and hasattr(backend, "reason_relay_batch")
                 for group, (name, objective) in enumerate(active_strategies):
                     if on_progress:
                         on_progress(f"{round_label(round_index + 1)} · drafting {group + 1} of {count} ({name})")
@@ -1255,27 +1482,60 @@ class Solver:
                         parent_blocks = [
                             self._ensure_parent_block(brief, p, parent_cache, assignment, timings) for p in parents
                         ]
-                        plan(group, name, objective, parents)
-                        if opts.mode == "latent":
+                        roles = plan(group, name, objective, parents)
+                        is_relay = uses_latent and can_relay and self._is_relay_strategy(name, latent_cfg["topology"])
+                        if uses_latent:
                             t0 = perf_counter()
-                            swarm_kwargs = {"role_offset": 2 * group + round_index, "independent_check": name == "challenge"}
-                            if stop_event is not None:
-                                swarm_kwargs["stop_event"] = stop_event
-                            blocks, kept = swarm(brief, parent_blocks, objective, opts, **swarm_kwargs)
-                            if name in ("derive", "challenge") and parent_blocks:
-                                parent_ids_set = {id(b) for b in parent_blocks}
-                                blocks = [b for b in blocks if id(b) not in parent_ids_set]
-                            elif (
-                                name == "synthesize"
-                                and len(parent_blocks) == 2
-                                and len(blocks) >= 3
-                                and blocks[0] is brief
-                                and blocks[1] is parent_blocks[0]
-                                and blocks[2] is parent_blocks[1]
-                            ):
-                                blocks = [brief, parent_blocks[1], parent_blocks[0], *blocks[3:]]
-                            timings["latent_s"] += perf_counter() - t0
-                            agent_steps += opts.agents * opts.steps
+                            if is_relay:
+                                stages = self._relay_stages_for(name, bool(parents), assignment, len(stage_steps))
+                                rel_pref = [decoy_brief] if opts.mode == "mismatched-latent" else [brief, *parent_blocks]
+                                rel_focuses = [
+                                    self.encode(
+                                        ("\n\n" + objective + " " + st_text) if st_i == 0 else ("\n\n" + st_text)
+                                    )
+                                    for st_i, (_, st_text) in enumerate(stages)
+                                ]
+                                r_trace = self._call_reason_relay_batch(
+                                    backend, [rel_pref], [rel_focuses], stage_steps, latent_cfg, stop_event=stop_event
+                                )[0]
+                                writer_parents = (
+                                    []
+                                    if name in ("derive", "challenge")
+                                    else ([parent_blocks[1], parent_blocks[0]] if (name == "synthesize" and len(parent_blocks) == 2) else list(parent_blocks))
+                                )
+                                blocks = [brief, *writer_parents, r_trace.block]
+                                kept = list(roles)
+                                timings["latent_s"] += perf_counter() - t0
+                                agent_steps += getattr(r_trace, "steps_used", 0) or sum(stage_steps)
+                            else:
+                                swarm_kwargs = {"role_offset": 2 * group + round_index, "independent_check": name == "challenge"}
+                                if stop_event is not None:
+                                    swarm_kwargs["stop_event"] = stop_event
+                                if opts.mode == "mismatched-latent":
+                                    decoy_blocks, kept = swarm(decoy_brief, [], objective, opts, **swarm_kwargs)
+                                    agent_blocks = [b for b in decoy_blocks if b is not decoy_brief]
+                                    writer_parents = (
+                                        []
+                                        if name in ("derive", "challenge")
+                                        else ([parent_blocks[1], parent_blocks[0]] if (name == "synthesize" and len(parent_blocks) == 2) else list(parent_blocks))
+                                    )
+                                    blocks = [brief, *writer_parents, *agent_blocks]
+                                else:
+                                    blocks, kept = swarm(brief, parent_blocks, objective, opts, **swarm_kwargs)
+                                    if name in ("derive", "challenge") and parent_blocks:
+                                        parent_ids_set = {id(b) for b in parent_blocks}
+                                        blocks = [b for b in blocks if id(b) not in parent_ids_set]
+                                    elif (
+                                        name == "synthesize"
+                                        and len(parent_blocks) == 2
+                                        and len(blocks) >= 3
+                                        and blocks[0] is brief
+                                        and blocks[1] is parent_blocks[0]
+                                        and blocks[2] is parent_blocks[1]
+                                    ):
+                                        blocks = [brief, parent_blocks[1], parent_blocks[0], *blocks[3:]]
+                                timings["latent_s"] += perf_counter() - t0
+                                agent_steps += opts.agents * opts.steps
                         else:
                             writer_parents = (
                                 [parent_blocks[1], parent_blocks[0]]
@@ -1294,7 +1554,7 @@ class Solver:
                         decode_options["on_progress"] = lambda msg, r=round_index + 1, g=group + 1, n=name: on_progress(
                             f"{round_label(r)} · drafting {g} of {count} ({n}) · {msg}"
                         )
-                    if backend is not None and parents and not (opts.mode == "latent" and name in ("derive", "challenge")):
+                    if backend is not None and parents and not (uses_latent and name in ("derive", "challenge")):
                         pools = []
                         pool_parents = [parents[1], parents[0]] if (name == "synthesize" and len(parents) == 2) else parents
                         for p in pool_parents:
@@ -1355,6 +1615,8 @@ class Solver:
 
                     if backend is not None:
                         keep_blocks = {id(brief), *(id(b) for b in parent_cache.values())}
+                        if decoy_brief is not None:
+                            keep_blocks.add(id(decoy_brief))
                         for blk in blocks:
                             if id(blk) not in keep_blocks:
                                 backend.release_block(blk)
@@ -1652,6 +1914,8 @@ class Solver:
                 break
 
         self._release_parent_cache(parent_cache)
+        if decoy_brief is not None and backend is not None:
+            backend.release_block(decoy_brief)
         if winner is None:
             raise ValueError("The writer produced no answer. Try a larger token budget or another seed.")
         emit("winner", id=winner.id)
@@ -1661,6 +1925,7 @@ class Solver:
             "backend": backend_name,
             "model": self.model_id,
             "checkpoint": str(self.path),
+            "latent_config": latent_cfg,
             "round_budget": asdict(round_budget),
             "rounds_completed": rounds_completed,
         }
