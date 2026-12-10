@@ -4,6 +4,8 @@
 
 Instead of generating a single draft in one forward pass, Conclave runs competing swarms of agents that think in **continuous latent space** (without intermediate token sampling), selects diverse reasoning trajectories by geometric distance, transfers their KV-cache states into a writer via rotary position relocation, and ranks competing manuscripts through **order-debiased pairwise editorial review** across multiple rounds.
 
+![Conclave Writing Studio — Swarm Room](docs/images/conclave-studio.jpg)
+
 ---
 
 ## Key Capabilities
