@@ -23,8 +23,13 @@ DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/mode
 DEFAULT_LOCAL_JUDGE_MODEL = "gemma-4-31b-qat"
 DEFAULT_LOCAL_JUDGE_URL = "http://127.0.0.1:8768"
 DEFAULT_LOCAL_JUDGE_PARALLEL = 2
-DEFAULT_LOCAL_JUDGE_CTX = 12288
+DEFAULT_LOCAL_JUDGE_CTX_PER_SLOT = 12288
+DEFAULT_LOCAL_JUDGE_CTX = DEFAULT_LOCAL_JUDGE_CTX_PER_SLOT * DEFAULT_LOCAL_JUDGE_PARALLEL
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+_EXCEED_CTX_RE = re.compile(
+    r"request\s*\(\s*(\d+)\s+tokens?\s*\)\s+exceeds.*?(?:context\s+size|available\s+context)\s*\(\s*(\d+)\s+tokens?\s*\)",
+    re.IGNORECASE,
+)
 _MAX_STRENGTH = 4.0
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _EMPTY_KEEPER_RE = re.compile(r"^(?:none|n/?a|nothing|null|nil|-+)$", re.IGNORECASE)
@@ -152,6 +157,19 @@ def resolve_local_judge_parallel(explicit_parallel: int | None = None) -> int:
     return DEFAULT_LOCAL_JUDGE_PARALLEL
 
 
+def resolve_local_judge_ctx(explicit_ctx: int | None = None, *, parallel: int | None = None) -> int:
+    """Resolve total llama-server --ctx-size (divided across --parallel slots by llama.cpp)."""
+    raw = explicit_ctx if explicit_ctx is not None else os.environ.get("CONCLAVE_LOCAL_JUDGE_CTX", "")
+    try:
+        val = int(raw)
+        if val >= 1024:
+            return val
+    except (TypeError, ValueError):
+        pass
+    slots = resolve_local_judge_parallel(parallel)
+    return DEFAULT_LOCAL_JUDGE_CTX_PER_SLOT * slots
+
+
 def is_local_judge_configured() -> bool:
     """True when either an external local judge URL or an on-demand GGUF model path is configured."""
     return bool(resolve_local_judge_url())
@@ -173,7 +191,7 @@ class LocalJudgeManager:
         model_path: str | None = None,
         binary: str | None = None,
         parallel: int | None = None,
-        ctx_size: int = DEFAULT_LOCAL_JUDGE_CTX,
+        ctx_size: int | None = None,
         reasoning_budget: int = 256,
         log_path: str | Path | None = None,
     ) -> None:
@@ -182,7 +200,7 @@ class LocalJudgeManager:
         self.url = resolve_local_judge_url(url)
         self.model = resolve_local_judge_model(model)
         self.parallel = resolve_local_judge_parallel(parallel)
-        self.ctx_size = int(ctx_size)
+        self.ctx_size = resolve_local_judge_ctx(ctx_size, parallel=self.parallel)
         self.reasoning_budget = int(reasoning_budget)
         self.log_path = Path(log_path) if log_path else None
         self._proc: subprocess.Popen[Any] | None = None
@@ -559,6 +577,80 @@ def compare_pairs_gemini(
     return scores.margins
 
 
+def _parse_exceed_context_error(err_body: str) -> tuple[int, int] | None:
+    """Extract `(n_prompt_tokens, n_ctx)` from a llama-server `exceed_context_size_error` HTTP 400 body."""
+    if not err_body:
+        return None
+    try:
+        parsed = json.loads(err_body)
+        err = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(err, dict):
+            err_type = str(err.get("type", "")).lower()
+            msg = str(err.get("message", ""))
+            if err_type == "exceed_context_size_error" or "exceeds the available context" in msg.lower():
+                n_prompt = err.get("n_prompt_tokens")
+                n_ctx = err.get("n_ctx")
+                if isinstance(n_prompt, int) and isinstance(n_ctx, int) and n_prompt > 0 and n_ctx > 0:
+                    return n_prompt, n_ctx
+    except ValueError:
+        pass
+    match = _EXCEED_CTX_RE.search(err_body)
+    if match:
+        n_prompt, n_ctx = int(match.group(1)), int(match.group(2))
+        if n_prompt > 0 and n_ctx > 0:
+            return n_prompt, n_ctx
+    return None
+
+
+def _trim_head_tail(text: str, max_chars: int) -> str:
+    """Trim a long text symmetrically by keeping head + tail so thesis and ending stay visible."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    marker = "\n\n[... middle excerpt omitted to fit judge context ...]\n\n"
+    if max_chars <= len(marker) + 80:
+        return cleaned[: max(0, max_chars - 1)].rstrip() + "…"
+    budget = max_chars - len(marker)
+    head_len = int(budget * 0.65)
+    tail_len = budget - head_len
+    head = cleaned[:head_len].rsplit(" ", 1)[0].rstrip() or cleaned[:head_len]
+    tail_slice = cleaned[-tail_len:]
+    tail = tail_slice.split(" ", 1)[1].lstrip() if " " in tail_slice else tail_slice
+    return f"{head}{marker}{tail}"
+
+
+def _fit_pairwise_prompt_to_ctx(
+    brief_text: str,
+    candidate_a: str,
+    candidate_b: str,
+    instruction: str,
+    *,
+    n_prompt_tokens: int,
+    n_ctx: int,
+    reserve_tokens: int = 768,
+) -> tuple[str, tuple[str, str, str, str]]:
+    """Symmetrically compact both candidates (and oversized brief context) to fit inside `n_ctx`."""
+    target_tokens = max(512, n_ctx - reserve_tokens)
+    scale = max(0.20, min(0.88, (target_tokens / max(1, n_prompt_tokens)) * 0.90))
+    brief_s = brief_text.strip()
+    a_s = candidate_a.strip()
+    b_s = candidate_b.strip()
+    reducible_chars = len(brief_s) + len(a_s) + len(b_s)
+    target_chars = max(1600, int(reducible_chars * scale))
+
+    # Give the brief up to 35% of the compacted budget (at least 1,200 chars), then split the rest
+    # strictly equally between Candidate A and Candidate B so positional fairness is preserved.
+    brief_cap = min(len(brief_s), max(1200, int(target_chars * 0.35)))
+    per_cand_cap = max(400, (target_chars - brief_cap) // 2)
+    trimmed_brief = _trim_head_tail(brief_s, brief_cap)
+    trimmed_a = _trim_head_tail(a_s, per_cand_cap)
+    trimmed_b = _trim_head_tail(b_s, per_cand_cap)
+    return (
+        _build_pairwise_prompt(trimmed_brief, trimmed_a, trimmed_b, instruction),
+        (trimmed_brief, trimmed_a, trimmed_b, instruction),
+    )
+
+
 def _call_local_judge_read(
     prompt: str,
     *,
@@ -568,24 +660,31 @@ def _call_local_judge_read(
     max_attempts: int = 3,
     stop_event: Any = None,
     transport: Callable[[urllib.request.Request, float], dict[str, Any]] | None = None,
+    prompt_parts: tuple[str, str, str, str] | None = None,
 ) -> PairwiseRead:
     url = base_url if base_url.endswith("/chat/completions") else f"{base_url.rstrip('/')}/v1/chat/completions"
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.1,
-        "max_tokens": 600,
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "verdict",
-                "strict": True,
-                "schema": _OPENAI_VERDICT_SCHEMA,
-            },
-        },
-    }
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    cur_prompt = prompt
+    cur_parts = prompt_parts
+    max_out_tokens = 600
 
+    def _encode_body(text: str) -> bytes:
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": text}],
+            "temperature": 0.1,
+            "max_tokens": max_out_tokens,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "verdict",
+                    "strict": True,
+                    "schema": _OPENAI_VERDICT_SCHEMA,
+                },
+            },
+        }
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    body = _encode_body(cur_prompt)
     last_error: Exception | None = None
     for attempt in range(max_attempts):
         if stop_event is not None and stop_event.is_set():
@@ -615,9 +714,21 @@ def _call_local_judge_read(
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
             except Exception:
                 pass
+            if exc.code == 400 and cur_parts is not None and attempt + 1 < max_attempts:
+                ctx_info = _parse_exceed_context_error(err_body)
+                if ctx_info is not None:
+                    n_prompt, n_ctx = ctx_info
+                    cur_prompt, cur_parts = _fit_pairwise_prompt_to_ctx(
+                        *cur_parts,
+                        n_prompt_tokens=n_prompt,
+                        n_ctx=n_ctx,
+                        reserve_tokens=max_out_tokens + 192,
+                    )
+                    body = _encode_body(cur_prompt)
+                    continue
             last_error = RuntimeError(f"Local judge HTTP {exc.code}: {err_body or exc.reason}")
             if exc.code not in _RETRYABLE_STATUS_CODES or attempt + 1 >= max_attempts:
                 raise last_error from exc
@@ -660,12 +771,22 @@ def compare_pairs_local_judge(
     model_id = resolve_local_judge_model(model)
     workers = resolve_local_judge_parallel(max_workers)
 
-    prompts = []
+    read_items: list[tuple[str, tuple[str, str, str, str]]] = []
     for first_text, second_text in pairs:
-        prompts.append(_build_pairwise_prompt(brief_text, first_text, second_text, instruction))
-        prompts.append(_build_pairwise_prompt(brief_text, second_text, first_text, instruction))
+        read_items.append(
+            (
+                _build_pairwise_prompt(brief_text, first_text, second_text, instruction),
+                (brief_text, first_text, second_text, instruction),
+            )
+        )
+        read_items.append(
+            (
+                _build_pairwise_prompt(brief_text, second_text, first_text, instruction),
+                (brief_text, second_text, first_text, instruction),
+            )
+        )
 
-    total_reads = len(prompts)
+    total_reads = len(read_items)
     wave_size = max(2, (workers // 2) * 2)
     scores = ReviewScores(on_reads)
     all_reads: list[PairwiseRead] = []
@@ -675,10 +796,10 @@ def compare_pairs_local_judge(
             if stop_event is not None and stop_event.is_set():
                 raise RunCancelled("Run stopped.")
             end = min(start + wave_size, total_reads)
-            batch_prompts = prompts[start:end]
+            batch_items = read_items[start:end]
             if on_progress:
                 on_progress(f"reads {start + 1}-{end} of {total_reads} ({model_id})")
-            scores.begin(len(batch_prompts))
+            scores.begin(len(batch_items))
 
             futures = {
                 pool.submit(
@@ -689,10 +810,11 @@ def compare_pairs_local_judge(
                     timeout=timeout,
                     stop_event=stop_event,
                     transport=transport,
+                    prompt_parts=parts,
                 ): idx
-                for idx, prompt in enumerate(batch_prompts)
+                for idx, (prompt, parts) in enumerate(batch_items)
             }
-            batch_reads: list[PairwiseRead] = [PairwiseRead(0.0)] * len(batch_prompts)
+            batch_reads: list[PairwiseRead] = [PairwiseRead(0.0)] * len(batch_items)
             for fut in as_completed(futures):
                 idx = futures[fut]
                 batch_reads[idx] = fut.result()

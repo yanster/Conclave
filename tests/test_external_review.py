@@ -214,10 +214,59 @@ class ExternalReviewTests(unittest.TestCase):
             cmd = popen_mock.call_args.args[0]
             self.assertIn("/tmp/gemma-4-31b.gguf", cmd)
             self.assertIn("--parallel", cmd)
+            ctx_idx = cmd.index("--ctx-size")
+            self.assertEqual(cmd[ctx_idx + 1], "24576")  # 12288 per slot × 2 parallel slots
 
             mgr.stop()
             fake_proc.terminate.assert_called_once()
             self.assertIsNone(mgr._proc)
+
+    def test_local_judge_recovers_symmetrically_from_exceed_context_size_http_400(self):
+        import io
+        import urllib.error
+
+        seen_prompts = []
+
+        def fake_transport(req, timeout):
+            body = json.loads(req.data.decode("utf-8"))
+            prompt = body["messages"][0]["content"]
+            seen_prompts.append(prompt)
+            # Simulate llama-server rejecting prompts over 18,000 chars with exact HTTP 400 JSON payload.
+            if len(prompt) > 18000:
+                err_json = json.dumps({
+                    "error": {
+                        "code": 400,
+                        "message": "request (6411 tokens) exceeds the available context size (6144 tokens), try increasing it",
+                        "type": "exceed_context_size_error",
+                        "n_prompt_tokens": 6411,
+                        "n_ctx": 6144,
+                    }
+                }).encode("utf-8")
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {}, io.BytesIO(err_json)
+                )
+            a_part, b_part = prompt.split("Candidate B:\n", 1)
+            winner = "A" if "BETTER_ANCHOR" in a_part else "B" if "BETTER_ANCHOR" in b_part else "TIE"
+            return {"choices": [{"message": {"content": json.dumps({"winner": winner, "strength": 3.0, "reason": "ok", "loser_keeper": ""})}}]}
+
+        long_a = "BETTER_ANCHOR opening thesis. " + ("alpha detail sentence. " * 450) + " Closing takeaway."
+        long_b = "WEAK_ANCHOR opening thesis. " + ("beta detail sentence. " * 450) + " Closing takeaway."
+        margins = compare_pairs_local_judge(
+            "Brief: write a clear technical essay. " + ("context note. " * 100),
+            [(long_a, long_b)],
+            "\n\nEvaluate both drafts.",
+            base_url="http://127.0.0.1:8768",
+            model="gemma-4-31b-qat",
+            transport=fake_transport,
+        )
+        self.assertEqual(margins, [3.0])
+        # Both (A,B) and (B,A) failed once with 400 and succeeded on symmetric retry (4 total calls).
+        self.assertEqual(len(seen_prompts), 4)
+        retried = [p for p in seen_prompts if len(p) <= 18000]
+        self.assertEqual(len(retried), 2)
+        for p in retried:
+            self.assertIn("middle excerpt omitted to fit judge context", p)
+            self.assertIn("Closing takeaway.", p)
 
 
 if __name__ == "__main__":

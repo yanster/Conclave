@@ -119,6 +119,7 @@ Longer prompts can also be piped via `stdin`. To run a lightweight smoke search:
 | `CONCLAVE_LOCAL_JUDGE_MODEL_PATH` | GGUF path for lazy on-demand `llama-server` spawning (only started when `--reviewer judge` is used). |
 | `CONCLAVE_LOCAL_JUDGE_BIN` | Path to the `llama-server` binary for on-demand judge spawning. |
 | `CONCLAVE_LOCAL_JUDGE_PARALLEL` | Parallel review slots for the local CoT judge (default `2`). |
+| `CONCLAVE_LOCAL_JUDGE_CTX` | Total context size passed to `llama-server --ctx-size` (default `12288 × parallel`, i.e. `24576` for 2 slots). |
 | `CONCLAVE_GEMINI_API_KEY` / `GEMINI_API_KEY` | API key for `--reviewer gemini` or `--research-llm gemini`. |
 | `CONCLAVE_GEMINI_REVIEW_MODEL` | Model ID for Gemini review/research (default `gemini-4-neon`). |
 | `CONCLAVE_GEMINI_THINKING_LEVEL` | Thinking budget for Gemini pairwise review (`low`, `medium`, `high`, `xhigh`; default `low`). |
