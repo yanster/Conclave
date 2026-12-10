@@ -1,0 +1,83 @@
+:root {
+  color-scheme: light;
+  --paper: #f7f5e8; --ink: #17392f; --line: #bec3ad; --muted: #4f6051;
+  --dark: #17382e; --lime: #e1efa5;
+  font: 15px/1.45 "Helvetica Neue", Arial, sans-serif; color: var(--ink); background: var(--paper);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body, h1, h2, h3, p, ol, blockquote { margin: 0; }
+button, select { font: inherit; color: inherit; }
+button, select, summary { cursor: pointer; }
+button:disabled { cursor: default; }
+button:focus-visible, a:focus-visible, select:focus-visible, summary:focus-visible { outline: 3px solid #b4692d; outline-offset: 3px; }
+.sitebar { min-height: 55px; background: var(--dark); color: #eff4dd; padding: 8px max(20px,calc((100% - 1070px)/2)); display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.brand { font-size: 22px; font-weight: 670; letter-spacing: -1px; display:flex; align-items:center; gap:10px; }
+.logo { color:var(--lime); font: 25px/1 monospace; transform:skewY(-10deg); }
+.sitebar a { color: #edf2dd; text-decoration-thickness: 1px; text-underline-offset: 4px; font-size: 13px; }
+main { max-width: 1110px; margin: auto; padding: 24px 20px 36px; }
+.game-head, .brief-bar, .marquee, .stage-heading, .action-row { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+.game-head { padding: 1px 0 18px; }
+h1, h2, .option-title, blockquote, .result-text { font-family: "Iowan Old Style", Palatino, Georgia, serif; }
+h1 { font-size: clamp(40px,5.2vw,67px); font-weight: 500; line-height: 1.06; letter-spacing: -.058em; }
+h1 em { color: #456a47; font-weight: 400; }
+.game-head p, #instruction { color:var(--muted); font-size: 14px; margin-top: 5px; }
+.scores { display:flex; border: 1px solid #b7bda5; background: #edeedc; color: var(--dark); padding: 7px 0; }
+.scores div { min-width: 70px; padding: 0 14px; display:grid; }
+.scores div+div {border-left: 1px solid var(--line);}
+.scores span, .brief-bar label, #counter, .marquee li, .letter, .scores strong { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; }
+.scores span, .brief-bar label, #counter { text-transform: uppercase; font-size: 10px; letter-spacing: .1em; }
+.scores strong { font-size: 22px; line-height: 1.1; }
+.brief-bar { justify-content:flex-start; flex-wrap:wrap; gap:6px 13px; padding: 9px 0 14px; border-top: 1px solid var(--line); }
+.brief-bar label { font-weight: 700; }
+.brief-bar select { max-width: 100%; background: #fffef6; border: 1px solid var(--line); padding: 6px 24px 6px 8px; border-radius: 3px; font-weight: 580; font-size: 13px; }
+.brief-bar p { flex:1 1 240px; font-size: 13px; color:var(--muted); }
+.cabinet { border: 2px solid var(--dark); background: #193c33; border-radius: 6px 6px 0 0; overflow: hidden; }
+.marquee { min-height: 36px; background: #15332c; color: #c7d7bc; padding: 4px 14px; }
+.marquee ol { padding:0; list-style:none; display:flex; gap:20px; align-items:center; }
+.marquee li { font-size: 11px; }
+.marquee li::before { content:""; display:inline-block; width:6px; height:6px; border:1px solid #849e88; margin-right:6px; vertical-align:1px; }
+.marquee li[aria-current] { color:var(--lime); }
+.marquee li[aria-current]::before { background:var(--lime); border-color:var(--lime); }
+.marquee li.done::before { background:#77aa8b; }
+#motion { background: transparent; color:#e2e8d6; border:1px solid #6a8774; font-size: 11px; padding: 4px 9px; border-radius: 3px; }
+#room { width:100%; height:auto; display:block; image-rendering:pixelated; }
+.console { background:#fffdf4; border: 1px solid #adb69e; border-top:0; border-radius:0 0 6px 6px; padding: 18px 20px 15px; }
+.stage-heading { align-items:flex-start; }
+h2 { font-size:clamp(24px,2.6vw,33px); font-weight:500; line-height:1.1; letter-spacing:-.035em; }
+#counter { padding:4px 0; color:var(--muted); white-space:nowrap; }
+#choices { margin: 15px 0 12px; display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:9px; }
+#choices.pair { grid-template-columns: repeat(2,minmax(0,1fr)); }
+#choices.finish { display:block; }
+.option { position:relative; display:flex; align-items:flex-start; gap:8px; padding: 11px 10px; text-align:left; background: #f7f7ea; border: 1px solid var(--line); border-radius: 4px; }
+.option:hover:enabled { background: #eff2dd; border-color: #799078; }
+.option[aria-pressed=true] { background:#e9f1d7; border-color:#355c40; box-shadow: inset 0 -3px #355c40; }
+.letter { min-width:22px; height:22px; text-align:center; border:1px solid #657863; border-radius:3px; background:var(--swatch,#e3e9d2); color:#263e32; font-size:12px; font-weight:700; line-height:20px; }
+.option-title { display:block; font-size:18px; font-weight:600; line-height:1.15; }
+.option-detail { display:block; font-size:12px; line-height:1.45; color:#42584a; margin-top:5px; }
+.pair .option-detail { font: 16px/1.45 "Iowan Old Style",Georgia,serif; color:var(--ink); }
+.action-row { min-height: 36px; align-items:center; }
+#feedback { font-size:13px; color:#3b5944; flex:1; }
+.advance { border: 1px solid var(--dark); border-radius:3px; background:var(--dark); color:var(--lime); font-size:13px; font-weight:650; padding:9px 15px; }
+.advance:disabled { color:#54674d; background:#e3e7d5; border-color:#b5bea8; }
+blockquote { border-left: 3px solid #8ba477; margin:12px 0 2px; padding:5px 12px; color:#344c39; background:#f4f4e4; font-size:16px; }
+.result-text { font-size:19px; line-height:1.5; padding:12px 0; border-block:1px solid var(--line); }
+.under-hood { margin:14px 2px; font-size:13px; color:var(--muted); }
+.under-hood summary { width:fit-content; text-decoration:underline; text-underline-offset:3px; }
+.under-hood p { margin-top:7px; max-width:85ch; }
+@media (max-width: 760px) {
+  main {padding:18px 12px 30px;}
+  #choices { grid-template-columns:1fr 1fr; }
+  .scores div { min-width:51px; padding:0 8px; }
+  .console { padding:15px 12px; }
+}
+@media (max-width: 470px) {
+  .sitebar {min-height:46px;} .game-head {gap:8px;} .game-head p {font-size:12px;}
+  .scores strong {font-size:17px;} .scores div {min-width:36px; padding:0 5px;}
+  .brief-bar {gap:6px 10px;} .brief-bar p {flex-basis:100%;}
+  .marquee {padding:4px 6px; gap:6px;} .marquee ol {gap:8px;}
+  .option {gap:5px; padding:9px 6px;} .option-title {font-size:16px;}
+  #choices.pair {grid-template-columns:1fr;}
+  .action-row {flex-wrap:wrap;} .action-row p {flex-basis:100%;}
+  .advance {width:100%;}
+}

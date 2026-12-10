@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#19392e">
+  <title>Conclave · Writing studio</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/studio.css">
+  <link rel="stylesheet" href="/swarm-room.css">
+  <script defer src="/room-inspector.js"></script>
+  <script defer src="/pair-review.js"></script>
+  <script defer src="/room-search-history.js"></script>
+  <script defer src="/swarm-room.js"></script>
+  <script defer src="/studio.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="identity"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><strong>Conclave</strong><span class="studio-name">Writing studio</span></div>
+    <div class="studio-tools">
+      <span class="engine"><span class="lamp" id="lamp" aria-hidden="true"></span><span id="engine">Local model</span></span>
+    </div>
+  </header>
+  <main>
+    <aside class="rail" aria-labelledby="brief-title">
+      <h1 id="brief-title">Writing brief</h1>
+      <form id="brief">
+        <fieldset id="fields">
+          <label>Format
+            <input name="format" list="formats" value="Essay" required>
+          </label>
+          <datalist id="formats"><option>Essay</option><option>Strategic memo</option><option>Blog post</option><option>Letter</option><option>Speech</option></datalist>
+          <label>Topic and purpose
+            <textarea name="topic" rows="3" placeholder="What should readers understand, feel or do?" required></textarea>
+          </label>
+          <label>Target length
+            <span class="number-field"><input name="target_words" type="number" min="1" max="10000" step="1" value="500" required><span>words</span></span>
+          </label>
+          <label>Audience<input name="audience" list="audiences" value="General readers" required></label>
+          <datalist id="audiences"><option>General readers</option><option>Decision makers</option><option>Students</option><option>Subject specialists</option></datalist>
+          <label>Writing style<input name="style" list="styles" value="Clear and direct" required></label>
+          <datalist id="styles"><option>Clear and direct</option><option>Persuasive</option><option>Analytical</option><option>Reflective</option><option>Literary</option></datalist>
+          <label><span>Facts and constraints <small>Optional</small></span>
+            <textarea name="context" rows="3" placeholder="Add background, source material or a starting draft."></textarea>
+          </label>
+          <label class="checkbox-field">
+            <input name="research" type="checkbox">
+            <span>Public web research <small>Plan upfront discovery and follow-up source checks</small></span>
+          </label>
+          <details class="advanced">
+            <summary>Search &amp; privacy settings</summary>
+            <div class="advanced-grid">
+              <label>Search depth
+                <select name="preset">
+                  <option value="quick">Quick (1 round · 2 swarms)</option>
+                  <option value="standard" selected>Standard (1–3 adaptive rounds · 4 swarms)</option>
+                  <option value="thorough">Thorough (2–4 adaptive rounds · 6 agents)</option>
+                </select>
+              </label>
+              <label>Round pacing
+                <select name="round_policy">
+                  <option value="" selected>Preset default</option>
+                  <option value="adaptive">Adaptive (stop on convergence)</option>
+                  <option value="fixed">Fixed rounds</option>
+                </select>
+              </label>
+              <label>Mode
+                <select name="mode">
+                  <option value="latent" selected>Latent swarm</option>
+                  <option value="no-latent">Evolutionary (no latent agents)</option>
+                  <option value="best-of">Independent best-of</option>
+                  <option value="direct">Direct single draft</option>
+                </select>
+              </label>
+              <label>Pairwise reviewer
+                <select name="reviewer">
+                  <option value="judge" selected>Local CoT judge (private)</option>
+                  <option value="local">Local writer model (self-review)</option>
+                  <option value="gemini">External · Gemini 4 Neon (fast)</option>
+                </select>
+              </label>
+              <label>Research model
+                <select name="research_llm">
+                  <option value="gemini">External · Gemini 4 Neon (link check + extract)</option>
+                  <option value="local" selected>Local writer model (private)</option>
+                  <option value="judge">Local CoT judge (private)</option>
+                </select>
+              </label>
+              <label><span>Confidential notes <small>Never sent to web search</small></span>
+                <textarea name="confidential_context" rows="2" placeholder="Internal figures or private constraints kept strictly local."></textarea>
+              </label>
+            </div>
+          </details>
+        </fieldset>
+        <button class="primary" id="write" type="submit" disabled><span>Write draft</span><span aria-hidden="true">→</span></button>
+      </form>
+      <div class="run-status"><p id="status" role="status" aria-live="polite"></p><button id="stop" class="text-button" type="button" hidden>Stop run</button></div>
+    </aside>
+    <section class="reader" aria-label="Writing desk">
+      <nav class="toolbar" aria-label="Reading view">
+        <div class="views">
+          <button type="button" data-view="manuscript" aria-controls="manuscript" aria-pressed="true">Manuscript</button>
+          <button type="button" data-view="swarm-room" aria-controls="swarm-room" aria-pressed="false">Swarm room</button>
+          <button type="button" data-view="review" aria-controls="review" aria-pressed="false">Editorial review</button>
+        </div>
+        <div class="toolbar-right">
+          <select id="history" class="history-select" aria-label="Saved manuscripts" hidden></select>
+          <label class="import-label"><input type="file" id="import-trace" accept=".json,application/json" hidden>Open trace</label>
+          <span class="badge" id="badge">Example essay</span>
+        </div>
+      </nav>
+      <article id="manuscript" class="page">
+        <section id="draft-preview" hidden><button type="button" class="text-button" id="draft-return">← Return to Swarm room</button><p class="kicker" id="draft-caption"></p><h2 class="headline" id="draft-heading"></h2><div class="prose" id="draft-body"></div></section>
+        <div id="manuscript-original"><p class="kicker" id="format-label">Public life</p>
+        <h2 class="headline" id="title">Who gets to <em>sit down?</em></h2>
+        <p class="meta" id="metadata"></p>
+        <p id="warning" class="notice" hidden></p>
+        <div class="prose" id="body">
+          <p>A bench halfway home changes the size of a neighborhood. For someone carrying groceries on a bad knee, the walk from the bus stop might be two manageable trips with a rest between them. Take away the bench and the same few blocks can put the market out of reach.</p>
+          <p>A café chair looks like a substitute until you imagine asking for one with no money in your pocket. Public seating gives anyone permission to pause. A teenager waiting for a ride and a night-shift nurse waiting for the first bus can sit beside each other without either having to explain why they are there.</p>
+          <div id="ending" hidden>
+            <p>Residents who object to a bench outside their windows have a claim on the street, too. A seat tucked against a bedroom wall can turn an ordinary late conversation into a sleepless night. Moving it toward a well-lit bus shelter could preserve the rest stop and give the household some quiet. Removing every seat on the block settles one complaint by handing the cost to people who may never make it to a public meeting.</p>
+            <p>Before taking out a bench, a city should walk the route with someone who depends on it. Ask where they would stop next. If the answer is “I’d stay home,” the council has learned what that little patch of pavement is worth.</p>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="text-button" id="read-more" type="button" aria-controls="ending" aria-expanded="false">Read full essay ↓</button>
+          <button class="text-button" id="copy" type="button" hidden>Copy manuscript</button>
+          <span id="copy-status" class="meta" role="status"></span>
+        </div>
+        </div>
+      </article>
+      <section id="swarm-room" hidden aria-label="Swarm room">
+        <div id="conclave-swarm-room">
+          <div class="qr-intro">
+            <div class="qr-eyebrow">Swarm room <span aria-hidden="true"> / </span> <strong id="room-status">Ready</strong></div>
+            <h2 id="room-topic">Follow a writing run</h2>
+            <p id="room-brief">Choose Write draft to watch the agents work and read their drafts as they develop.</p>
+          </div>
+          <div id="room-content" hidden>
+            <nav class="qr-navigation" aria-label="Run navigation">
+              <div class="qr-mode" role="group" aria-label="Viewing mode">
+                <button id="room-live" type="button" aria-pressed="false" disabled>Live</button>
+                <button id="room-history" type="button" aria-pressed="true">History</button>
+              </div>
+              <span id="room-location" class="qr-location"></span>
+              <label id="room-moments" hidden>Jump to <select id="room-all-moments" aria-label="Moment by round"></select></label>
+              <div class="qr-transport" role="group" aria-label="History playback" hidden>
+                <button type="button" class="qr-play" id="room-play">Play</button>
+                <time class="qr-clock" id="room-clock">0:00</time>
+                <input type="range" class="qr-scrub" id="room-seek" min="0" max="0" value="0" step="0.001" aria-label="Run time">
+                <span class="qr-duration" id="room-duration">0:00</span>
+                <button type="button" class="qr-play" id="room-review-step" hidden>Next read →</button>
+              </div>
+            </nav>
+            <section class="qr-map" aria-label="Swarm activity">
+              <details class="qr-activity-overview" open>
+              <summary class="qr-map-title"><h3>Swarm activity</h3><span id="room-count" class="qr-map-meta"></span></summary>
+              <nav id="room-run-steps" aria-label="Jump to a run step in History" hidden>
+                <div class="qr-phase-nav">
+                  <label for="room-phase">Phase</label>
+                  <button id="room-prev-phase" type="button" aria-label="Previous phase">‹</button>
+                  <select id="room-phase" aria-label="Run phase"></select>
+                  <button id="room-next-phase" type="button" aria-label="Next phase">›</button>
+                </div>
+                <div id="room-phase-steps" role="group" aria-label="Steps in selected phase"></div>
+              </nav>
+              <div class="qr-field">
+                <svg class="qr-network" role="img" aria-label="Agent trajectories, writers, drafts and review"></svg>
+                <div class="qr-branches" role="group" aria-label="Choose a draft to inspect"></div>
+              </div>
+              <div id="room-phase-map" hidden></div>
+              </details>
+              <details id="room-questions" class="qr-questions" hidden>
+                <summary>Writer questions <small id="room-questions-summary"></small></summary>
+                <div class="qr-question-layout"><div id="room-question-list"></div><section id="room-question-evidence" aria-label="Sources for the selected question"></section></div>
+                <button type="button" id="room-all-questions" hidden>Show all drafts</button>
+              </details>
+              <div class="qr-dispatch"><span class="qr-signal" aria-hidden="true"></span><span class="qr-event" id="room-event"></span></div>
+              <details class="qr-inspector" id="room-inspector" open hidden>
+                <summary><span class="qr-signal" aria-hidden="true"></span><span><span id="room-action"></span><strong id="room-question"></strong></span><span class="qr-chevron" aria-hidden="true"></span></summary>
+                <div id="room-detail"></div>
+              </details>
+              <details id="room-review-panel" class="qr-inspector" hidden>
+                <summary><span class="qr-signal" aria-hidden="true"></span><span class="qr-review-summary"><small id="room-review-round"></small><strong id="room-review-heading"></strong></span><span id="room-review-count"></span><span class="qr-chevron" aria-hidden="true"></span></summary>
+                <div class="qr-review-layout">
+                  <section class="qr-review-queue" aria-label="Draft pairs and read progress">
+                    <div class="qr-pair-heading"><h3>Draft pairs</h3><small id="room-pair-count"></small></div>
+                    <div id="room-review-pairs" role="group" aria-label="Choose a draft pair"></div>
+                    <label class="qr-compact-pairs">Draft pair <select id="room-review-select"></select></label>
+                    <p class="qr-review-key">A→B / B→A · ✓ Read <span>◉ Reading</span> ○ Queued</p>
+                  </section>
+                  <section class="qr-review-detail" aria-label="Selected pair">
+                    <div class="qr-review-label" id="room-pair-context"></div>
+                    <h3 id="room-pair-title"></h3>
+                    <div id="room-review-orders" role="group" aria-label="Inspect a reading order"><button type="button" data-order="0">A then B</button><button type="button" data-order="1">B then A</button></div>
+                    <div id="room-review-pages"></div>
+                    <p id="room-review-verdict" aria-live="polite"></p>
+                    <button type="button" id="room-preview">Preview both drafts</button>
+                  </section>
+                </div>
+                <section id="room-reader" aria-label="Full draft comparison" hidden>
+                  <div class="qr-reader-tools"><button type="button" id="room-reader-back">← Back to pairs</button><small>Pair pinned in History</small><div id="room-reader-tabs" role="group" aria-label="Draft to read"></div></div>
+                  <div id="room-reader-docs"></div>
+                </section>
+              </details>
+            </section>
+            <section id="room-search-history" class="qr-search-history" aria-labelledby="room-search-title" hidden>
+              <header class="qr-search-head">
+                <div><h3 id="room-search-title">Search history</h3>
+                  <p><span id="room-search-count" aria-live="polite"></span><span id="room-search-cutoff"></span></p>
+                </div>
+                <label id="room-search-sort">Order <select id="room-search-order" aria-label="Search history order">
+                  <option value="newest">Newest first</option><option value="oldest">Oldest first</option>
+                </select></label>
+              </header>
+              <div id="room-search-groups"></div>
+            </section>
+            <div class="qr-desk">
+              <section class="qr-manuscript" aria-label="Selected draft">
+                <div class="qr-section-head"><h3>Working draft</h3><span class="qr-byline" id="room-author"></span></div>
+                <article class="qr-proof"><div class="qr-proof-meta"><span id="room-draft-status"></span><span class="qr-wordcount" id="room-words"></span></div>
+                  <h4 id="room-title"></h4><div class="qr-prose" id="room-prose"></div><button type="button" class="text-button" id="room-open-draft" hidden>Read manuscript →</button></article>
+                <details class="qr-agents" id="room-assignments"><summary>Inspect agent assignments</summary><p id="room-objective"></p><ul class="qr-roster" id="room-roster"></ul></details>
+              </section>
+              <section aria-label="Draft excerpts">
+                <div class="qr-section-head"><h3>Draft excerpts</h3></div>
+                <div class="qr-ideas" id="room-ideas"></div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="review" class="page" hidden>
+        <p class="kicker">Editorial review</p>
+        <h2 class="review-title" id="review-title">Inside the argument</h2>
+        <p class="meta" id="review-progress" role="status" hidden></p>
+        <div id="review-rounds"></div>
+        <div id="review-body">
+          <dl><dt>Thesis</dt><dd>A public bench changes who can reach the market, catch the bus, or simply remain on the street.</dd>
+          <dt>Strongest objection</dt><dd>The neighbor losing sleep has a legitimate complaint. Moving one seat gives that objection a concrete answer while preserving a place to rest.</dd>
+          <dt>Choice of ending</dt><dd>A route walk gives residents a practical test. The last question returns to the shopper in the opening and lets the reader judge what removal would cost.</dd></dl>
+        </div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "conclave"
+version = "0.2.0"
+description = "Conclave: local multi-agent writing studio and latent reasoning engine for Apple silicon (MLX) and NVIDIA CUDA"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Yan Nuriyev"}]
+requires-python = ">=3.10"
+keywords = [
+    "llm",
+    "latent-reasoning",
+    "multi-agent",
+    "writing-studio",
+    "mlx",
+    "cuda",
+    "swarmevolve",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.26",
+    "huggingface-hub>=0.34",
+    "mlx-lm==0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.optional-dependencies]
+mlx = ["mlx-lm==0.32.2"]
+torch = ["torch>=2.4", "transformers>=4.50", "safetensors>=0.4"]
+
+[project.scripts]
+swarm-reason = "swarm_reason.cli:main"
+conclave = "swarm_reason.cli:main"
+conclave-studio = "swarm_reason.studio:main"
+
+[tool.setuptools]
+packages = ["swarm_reason", "swarm_reason.research"]
+
+[tool.setuptools.package-data]
+swarm_reason = ["web/*.html", "web/*.css", "web/*.js"]

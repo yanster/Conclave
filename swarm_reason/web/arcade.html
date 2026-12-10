@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#19392e">
+  <title>The Draft Arcade · Conclave</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/arcade.css">
+  <script type="module" src="/arcade.js"></script>
+</head>
+<body>
+  <header class="sitebar"><div class="brand"><span class="logo" aria-hidden="true">▦</span> Conclave</div>
+    <a href="/">← Writing studio</a>
+  </header>
+  <main>
+    <header class="game-head">
+      <div><h1>The Draft <em>Arcade</em></h1><p>Take the editor’s seat and turn a brief into a manuscript.</p></div>
+      <div class="scores" aria-label="Game scores"><div><span>Score</span><strong id="score">000</strong></div><div><span>Best</span><strong id="best">000</strong></div></div>
+    </header>
+    <div class="brief-bar"><label for="brief-select">Your brief</label>
+      <select id="brief-select">
+        <option value="bench">An essay on public benches</option>
+        <option value="library">A memo for a library director</option>
+        <option value="garden">A blog post on watering a garden</option>
+      </select>
+      <p id="brief-detail"></p>
+    </div>
+    <section class="cabinet" aria-label="Animated print room">
+      <div class="marquee"><ol id="steps"><li aria-current="step">Gather</li><li>Revise</li><li>Review</li></ol>
+        <button id="motion" type="button" aria-pressed="false">Pause motion</button></div>
+      <canvas id="room" width="480" height="134" aria-hidden="true"></canvas>
+    </section>
+    <section class="console" aria-labelledby="stage-title">
+      <div class="stage-heading"><div><h2 id="stage-title" tabindex="-1"></h2><p id="instruction"></p></div><span id="counter"></span></div>
+      <blockquote id="seed" hidden></blockquote>
+      <div id="choices"></div>
+      <div class="action-row"><p id="feedback" role="status" aria-live="polite"></p><button id="advance" class="advance" type="button"></button></div>
+    </section>
+    <details class="under-hood"><summary>How this maps to Conclave</summary><p id="explain"></p></details>
+    <noscript>Enable JavaScript to play the Draft Arcade.</noscript>
+  </main>
+</body>
+</html>
