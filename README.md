@@ -8,6 +8,12 @@ Instead of generating a single draft in one forward pass, Conclave runs competin
 
 ---
 
+## Why Local?
+
+Cloud LLM APIs only let you send text in and get tokens back, which makes what Conclave does impossible over a hosted endpoint. Conclave needs direct access to the running model: reading its embedding weights, feeding hidden states straight back into the transformer without sampling tokens, and stitching raw KV caches from separate latent agents into a writer by rotating their positional encodings in place. That only works when you control the weights and the inference loop yourself on local hardware, with the added benefit that your drafts and private notes never leave your machine.
+
+---
+
 ## Key Capabilities
 
 - **Local Writing Studio (`conclave-studio`)**: Browser UI with the **Swarm Room** live diagram, timeline scrubbing and **History** replay, interactive **Pairwise Editorial Review** matrix, side-by-side manuscript previews, **Saved manuscripts**, and **The Draft Arcade** (`/play`) interactive walkthrough.
